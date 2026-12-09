@@ -46,7 +46,12 @@ $imports = Join-Path $project 'target/windows-sqlite'
 New-Item -ItemType Directory -Path $imports -Force | Out-Null
 Copy-Item -LiteralPath $WindowsSqliteLibrary -Destination (Join-Path $imports 'sqlite3.lib') -Force
 $env:SQLITE3_LIB_DIR = $imports
-$env:RUSTFLAGS = '-C target-feature=+crt-static'
+$profilePath = [Environment]::GetFolderPath('UserProfile')
+$env:CARGO_ENCODED_RUSTFLAGS = @(
+    '-C', 'target-feature=+crt-static',
+    "--remap-path-prefix=$profilePath=/build",
+    "--remap-path-prefix=$($profilePath.Replace('\','/'))=/build"
+) -join [char]31
 if ($Linker) { $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $Linker }
 
 Push-Location $project
