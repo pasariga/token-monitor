@@ -1,0 +1,5 @@
+/target/
+/tools/
+/verify/
+*.sqlite3
+*.sqlite3-*
