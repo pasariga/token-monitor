@@ -526,17 +526,8 @@ pub(super) unsafe fn paint(hwnd: HWND, state: &State) {
             std::array::from_fn(|i| {
                 if model_usage[i].events > 0 {
                     model_usage[i]
-                } else if all[i].coverage != Coverage::Unavailable {
-                    Usage {
-                        today: Some(0),
-                        month: Some(0),
-                        previous_month: Some(0),
-                        lifetime: Some(0),
-                        coverage: all[i].coverage,
-                        ..Usage::default()
-                    }
                 } else {
-                    Usage::default()
+                    all[i].missing_model()
                 }
             })
         } else {

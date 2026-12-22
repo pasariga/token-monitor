@@ -79,6 +79,16 @@ pub struct Usage {
     pub events: i64,
 }
 
+impl Usage {
+    pub fn missing_model(self) -> Self {
+        let zero = (self.coverage == Coverage::Available).then_some(0);
+        Self {
+            today: zero, month: zero, previous_month: zero, lifetime: zero,
+            coverage: self.coverage, ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Snapshot {
     pub date: String,
@@ -121,6 +131,16 @@ struct Input {
 struct Health {
     observed: bool,
     partial: bool,
+}
+
+impl Health {
+    fn coverage(self) -> Coverage {
+        if self.observed && !self.partial { Coverage::Available } else { Coverage::Partial }
+    }
+
+    fn dated(self, count: i64) -> Option<i64> {
+        (count > 0 || self.coverage() == Coverage::Available).then_some(count)
+    }
 }
 
 pub struct Collector {
@@ -255,7 +275,7 @@ impl Collector {
             )?;
             let mut tokens_in = |from, to| -> Result<Option<i64>> {
                 let count: i64 = range.query_row(params![source_id, from, to], |row| row.get(0))?;
-                Ok((count > 0 || (health.observed && !health.partial)).then_some(count))
+                Ok(health.dated(count))
             };
             let (tokens, events) = total.unwrap_or_default();
             Ok(Usage {
@@ -264,11 +284,7 @@ impl Collector {
                 previous_month: tokens_in(prior_month, month)?,
                 lifetime: Some(tokens),
                 events,
-                coverage: if health.observed && !health.partial {
-                    Coverage::Available
-                } else {
-                    Coverage::Partial
-                },
+                coverage: health.coverage(),
             })
         };
         let mut models = BTreeMap::<String, [Usage; 4]>::new();
@@ -285,16 +301,12 @@ impl Collector {
             let label: String = row.get(1)?;
             let health = self.health[source];
             models.entry(label).or_default()[source] = Usage {
-                today: Some(row.get(2)?),
-                month: Some(row.get(3)?),
-                previous_month: Some(row.get(4)?),
+                today: health.dated(row.get(2)?),
+                month: health.dated(row.get(3)?),
+                previous_month: health.dated(row.get(4)?),
                 lifetime: Some(row.get(5)?),
                 events: row.get(6)?,
-                coverage: if health.partial {
-                    Coverage::Partial
-                } else {
-                    Coverage::Available
-                },
+                coverage: health.coverage(),
             };
         }
         Ok(Snapshot {
@@ -1215,6 +1227,38 @@ mod tests {
             core.snapshot_for(tomorrow, &offset, false)?.codex.today,
             Some(0)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn model_filter_does_not_turn_incomplete_observations_into_zeros() -> Result<()> {
+        let root = Sandbox::create();
+        let logs = root.0.join("logs");
+        let project = logs.join("project");
+        fs::create_dir_all(&project)?;
+        let path = project.join("session.jsonl");
+        fs::write(&path, concat!(r#"{"type":"assistant","timestamp":"2026-12-01T02:00:00Z","message":{"id":"sample","model":"alpha","usage":{"input_tokens":10,"output_tokens":5}}}"#, "\n"))?;
+        let mut core = Collector::open(&root.0.join("index"), Sources { claude: vec![logs], ..Sources::default() })?;
+        let date = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let zone = FixedOffset::east_opt(0).unwrap();
+        core.refresh(|| true)?;
+        let clean = core.snapshot_for(date, &zone, false)?;
+        assert_eq!(clean.models["alpha"][2], clean.claude);
+        assert_eq!(clean.claude.today, Some(0));
+        assert_eq!(clean.claude.missing_model().lifetime, Some(0));
+
+        // Removing an input source must preserve known counts but not invent
+        // certainty in the model picker, including a model absent from this client.
+        fs::remove_file(&path)?;
+        core.refresh(|| true)?;
+        let stale = core.snapshot_for(date, &zone, false)?;
+        let row = stale.models["alpha"][2];
+        assert_eq!(row, stale.claude);
+        assert_eq!(row.coverage, Coverage::Partial);
+        assert_eq!((row.month, row.lifetime), (Some(15), Some(15)));
+        assert_eq!((row.today, row.previous_month), (None, None));
+        assert_eq!(stale.claude.missing_model().lifetime, None);
+        assert_eq!(stale.gemini.missing_model(), Usage::default());
         Ok(())
     }
 
