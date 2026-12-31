@@ -582,7 +582,7 @@ impl Collector {
     ) -> Result<Option<Health>> {
         let mut cursor = self.cursor(&input.key)?;
         cursor.codex.prepare_cursor(cursor.offset > 0);
-        let mut file = File::open(&input.path)?;
+        let file = File::open(&input.path)?;
         let metadata = file.metadata()?;
         let size = metadata.len();
         let modified_at = modified(&metadata);
@@ -596,26 +596,10 @@ impl Collector {
         {
             return Ok(Some(file_health(&cursor, Source::Codex)));
         }
-        // Validate the complete immutable compressed artifact before any new
-        // events can commit. A damaged trailing frame must not admit events
-        // from an earlier decoded chunk of that artifact.
-        {
-            let mut validator = ZstdFrames::new(BufReader::with_capacity(64 * 1024, &mut file))?;
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                if !keep_running() {
-                    return Ok(None);
-                }
-                if validator.read(&mut buf)? == 0 {
-                    break;
-                }
-            }
-        }
-        let validated = file.metadata()?;
-        if validated.len() != size || modified(&validated) != modified_at {
-            return Err("compressed rollout changed during validation".into());
-        }
-        file.seek(SeekFrom::Start(0))?;
+        // Parse and validate the same decoded stream inside one transaction.
+        // Frame checksums and declared lengths are checked at EOF; no newly
+        // indexed events or cursor progress may commit before then.
+        let checked_file = file.try_clone()?;
         let decoder = ZstdFrames::new(BufReader::with_capacity(64 * 1024, file))?;
         let mut reader = RollingReader::new(decoder);
         // Seek by decoding bounded chunks. Compare the same last-128-byte
@@ -641,12 +625,14 @@ impl Collector {
         }
         let mut line = Vec::with_capacity(4096);
         let mut incomplete_tail = false;
+        // A late checksum failure, detected same-handle mutation, or interruption
+        // rolls back all newly parsed chunks and leaves the old cursor intact.
+        let tx = self.db.transaction()?;
         loop {
             if !keep_running() {
                 return Ok(None);
             }
             let start = cursor.offset;
-            let tx = self.db.transaction()?;
             let mut at_end = false;
             let mut paused = false;
             while cursor.offset - start < CHUNK_BYTES {
@@ -686,8 +672,6 @@ impl Collector {
                 0
             };
             cursor.modified = modified_at;
-            save(&tx, &input.key, &cursor)?;
-            tx.commit()?;
             if paused || !keep_running() {
                 return Ok(None);
             }
@@ -695,6 +679,14 @@ impl Collector {
                 break;
             }
         }
+        // The clone still refers to the exact file opened for parsing,
+        // even when its directory entry has been atomically replaced.
+        let parsed = checked_file.metadata()?;
+        if parsed.len() != size || modified(&parsed) != modified_at {
+            return Err("compressed rollout changed during parsing".into());
+        }
+        save(&tx, &input.key, &cursor)?;
+        tx.commit()?;
         let mut health = file_health(&cursor, Source::Codex);
         health.partial |= incomplete_tail;
         Ok(Some(health))
@@ -2179,5 +2171,252 @@ mod tests {
         assert_eq!(snapshot.lifetime, Some(125));
         assert_eq!(snapshot.coverage, Coverage::Partial);
         Ok(())
+    }
+
+    const TOCTOU_CORRECT: &[u8] = include_bytes!("../tests/fixtures/toctou_compact/correct.zst");
+    const TOCTOU_CHANGED: &[u8] = include_bytes!("../tests/fixtures/toctou_compact/changed.zst");
+    const TOCTOU_BAD_TAIL: &[u8] = include_bytes!("../tests/fixtures/toctou_compact/bad-tail.zst");
+    const TOCTOU_SMALL_CORRECT: &[u8] =
+        include_bytes!("../tests/fixtures/toctou_compact/small-correct.zst");
+    const TOCTOU_SMALL_BAD: &[u8] =
+        include_bytes!("../tests/fixtures/toctou_compact/small-bad.zst");
+
+    fn toctou_archive(tails: &[&[u8]]) -> Vec<u8> {
+        // An ordinary single-segment Zstandard frame with a 4-byte content
+        // size and one last raw block (RFC 8878, sections 3.1.1 and 3.1.1.2).
+        // Larger than the decoder's initial 64 KiB input buffer, so the next
+        // frame is read only after the controlled mutation.
+        let mut logical = br#"{"timestamp":"2026-10-01T00:00:00Z","type":"session_meta","payload":{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","timestamp":"2026-10-01T00:00:00Z"}}"#.to_vec();
+        logical.push(b'\n');
+        for _ in 0..80 {
+            logical.extend_from_slice(b"{\"type\":\"irrelevant\",\"value\":\"");
+            logical.extend(std::iter::repeat_n(b'a', 1024));
+            logical.extend_from_slice(b"\"}\n");
+        }
+        let len = logical.len() as u32;
+        assert!((64 * 1024..128 * 1024).contains(&len));
+        let mut bytes = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(&((len << 3) | 1).to_le_bytes()[..3]);
+        bytes.extend_from_slice(&logical);
+        for tail in tails {
+            bytes.extend_from_slice(tail);
+        }
+        bytes
+    }
+
+    // The callback fires at refresh entry, before the sole input, then
+    // after its decoder has opened and prefetched bytes, before parsing.
+    // No production hook or timing assumption is needed.
+    fn mutate_during_parse(core: &mut Collector, mutate: impl Fn()) -> Result<Snapshot> {
+        let trigger = 3usize;
+        let ticks = std::cell::Cell::new(0usize);
+        let fired = std::cell::Cell::new(false);
+        let result = core.refresh(|| {
+            ticks.set(ticks.get() + 1);
+            if ticks.get() == trigger {
+                mutate();
+                fired.set(true);
+            }
+            true
+        })?;
+        assert!(fired.get());
+        Ok(result)
+    }
+
+    fn assert_cold_compressed_retry(
+        initial: &[&[u8]],
+        mutate: impl Fn(&Path),
+        repaired: &[&[u8]],
+        expected: (i64, i64),
+    ) -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(&packed, toctou_archive(initial))?;
+        // Force an older stamp so same-length rewrites are observable even
+        // on filesystems with coarse write-time resolution.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&packed)?
+            .set_modified(SystemTime::now() - Duration::from_secs(10))?;
+        let mut core = Collector::open(&root.0.join("index"), sources.clone())?;
+        let rejected = mutate_during_parse(&mut core, || mutate(&packed))?;
+        assert_eq!(rejected.codex.events, 0);
+        assert!(core.health[Source::Codex as usize].partial);
+        let cursors: i64 = core
+            .db
+            .query_row("SELECT count(*) FROM cursors", [], |r| r.get(0))?;
+        assert_eq!(cursors, 0);
+        fs::write(&packed, toctou_archive(repaired))?;
+        let recovered = core.refresh(|| true)?;
+        assert_eq!(
+            (recovered.codex.lifetime, recovered.codex.events),
+            (Some(expected.0), expected.1)
+        );
+        assert_eq!(recovered.codex.coverage, Coverage::Available);
+        assert_eq!(core.refresh(|| true)?, recovered);
+        let mut cold = Collector::open(&root.0.join("oracle"), sources)?;
+        assert_eq!(cold.refresh(|| true)?, recovered);
+        Ok(())
+    }
+
+    fn append_compressed_frame(path: &Path, tail: &[u8]) {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(tail)
+            .unwrap();
+    }
+
+    #[test]
+    fn toctou_in_place_bad_large_frame_rolls_back() -> Result<()> {
+        assert_cold_compressed_retry(
+            &[TOCTOU_CORRECT],
+            |path| fs::write(path, toctou_archive(&[TOCTOU_BAD_TAIL])).unwrap(),
+            &[TOCTOU_CORRECT],
+            (111, 1),
+        )
+    }
+
+    #[test]
+    fn toctou_append_bad_large_frame_rolls_back() -> Result<()> {
+        assert_cold_compressed_retry(
+            &[],
+            |path| append_compressed_frame(path, TOCTOU_BAD_TAIL),
+            &[TOCTOU_CORRECT],
+            (111, 1),
+        )
+    }
+
+    #[test]
+    fn toctou_in_place_valid_large_rewrite_retries() -> Result<()> {
+        assert_cold_compressed_retry(
+            &[TOCTOU_CORRECT],
+            |path| fs::write(path, toctou_archive(&[TOCTOU_CHANGED])).unwrap(),
+            &[TOCTOU_CORRECT],
+            (111, 1),
+        )
+    }
+
+    #[test]
+    fn toctou_small_failed_frame_rolls_back_current_transaction() -> Result<()> {
+        assert_cold_compressed_retry(
+            &[TOCTOU_SMALL_CORRECT],
+            |path| fs::write(path, toctou_archive(&[TOCTOU_SMALL_BAD])).unwrap(),
+            &[TOCTOU_SMALL_CORRECT],
+            (111, 1),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toctou_atomic_replace_keeps_open_file_snapshot() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(&packed, toctou_archive(&[TOCTOU_CORRECT]))?;
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let replace = packed.with_extension("tmp");
+        fs::write(
+            &replace,
+            toctou_archive(&[TOCTOU_CORRECT, TOCTOU_VALID_TAIL]),
+        )?;
+        let older = mutate_during_parse(&mut core, || fs::rename(&replace, &packed).unwrap())?;
+        assert_eq!(older.codex.lifetime, Some(111));
+        assert_eq!(older.codex.coverage, Coverage::Available);
+        let newer = core.refresh(|| true)?;
+        assert_eq!(newer.codex.lifetime, Some(333));
+        assert_eq!(newer.codex.events, 2);
+        assert_eq!(newer.codex.coverage, Coverage::Available);
+        Ok(())
+    }
+
+    const TOCTOU_WARM_SEED: &[u8] =
+        include_bytes!("../tests/fixtures/toctou_compact/warm-seed.zst");
+    const TOCTOU_VALID_TAIL: &[u8] =
+        include_bytes!("../tests/fixtures/toctou_compact/append-good-tail.zst");
+    const TOCTOU_SAME_SIZE_CHANGED: &[u8] =
+        include_bytes!("../tests/fixtures/toctou_compact/same-size-changed.zst");
+
+    fn saved_cursor_state(core: &Collector) -> Result<String> {
+        Ok(core
+            .db
+            .query_row("SELECT state FROM cursors", [], |row| row.get(0))?)
+    }
+
+    #[test]
+    fn toctou_warm_cancellation_rolls_back_new_events_and_cursor() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(&packed, toctou_archive(&[TOCTOU_WARM_SEED]))?;
+        let mut core = Collector::open(&root.0.join("index"), sources.clone())?;
+        let seed = core.refresh(|| true)?;
+        assert_eq!(seed.codex.lifetime, Some(17));
+        let old_cursor = saved_cursor_state(&core)?;
+        fs::write(&packed, toctou_archive(&[TOCTOU_WARM_SEED, TOCTOU_CORRECT]))?;
+        let trigger = 3usize;
+        let calls = std::cell::Cell::new(0usize);
+        let interrupted = core.refresh(|| {
+            calls.set(calls.get() + 1);
+            calls.get() < trigger + 145
+        })?;
+        assert!(interrupted.interrupted);
+        assert_eq!(interrupted.codex.lifetime, Some(17));
+        assert_eq!(saved_cursor_state(&core)?, old_cursor);
+        drop(core);
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let repaired = core.refresh(|| true)?;
+        assert_eq!(repaired.codex.lifetime, Some(128));
+        assert_eq!(repaired.codex.events, 2);
+        assert_eq!(repaired.codex.coverage, Coverage::Available);
+        assert_eq!(repaired, core.refresh(|| true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn toctou_warm_bad_frame_keeps_previous_events_and_cursor() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(&packed, toctou_archive(&[TOCTOU_WARM_SEED]))?;
+        let mut core = Collector::open(&root.0.join("index"), sources.clone())?;
+        let seed = core.refresh(|| true)?;
+        assert_eq!(seed.codex.lifetime, Some(17));
+        let old_cursor = saved_cursor_state(&core)?;
+        fs::write(&packed, toctou_archive(&[TOCTOU_WARM_SEED, TOCTOU_CORRECT]))?;
+        let bad = mutate_during_parse(&mut core, || {
+            fs::write(
+                &packed,
+                toctou_archive(&[TOCTOU_WARM_SEED, TOCTOU_BAD_TAIL]),
+            )
+            .unwrap()
+        })?;
+        assert_eq!(bad.codex.lifetime, Some(17));
+        assert_eq!(bad.codex.coverage, Coverage::Partial);
+        assert_eq!(saved_cursor_state(&core)?, old_cursor);
+        fs::write(&packed, toctou_archive(&[TOCTOU_WARM_SEED, TOCTOU_CORRECT]))?;
+        drop(core);
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let repaired = core.refresh(|| true)?;
+        assert_eq!(repaired.codex.lifetime, Some(128));
+        assert_eq!(repaired.codex.events, 2);
+        assert_eq!(repaired.codex.coverage, Coverage::Available);
+        Ok(())
+    }
+
+    #[test]
+    fn toctou_append_valid_frame_retries_whole_file() -> Result<()> {
+        assert_cold_compressed_retry(
+            &[TOCTOU_CORRECT],
+            |path| append_compressed_frame(path, TOCTOU_VALID_TAIL),
+            &[TOCTOU_CORRECT, TOCTOU_VALID_TAIL],
+            (333, 2),
+        )
+    }
+
+    #[test]
+    fn toctou_same_size_valid_rewrite_rejected_by_modified_stamp() -> Result<()> {
+        assert_eq!(TOCTOU_SAME_SIZE_CHANGED.len(), TOCTOU_CORRECT.len());
+        assert_cold_compressed_retry(
+            &[TOCTOU_CORRECT],
+            |path| fs::write(path, toctou_archive(&[TOCTOU_SAME_SIZE_CHANGED])).unwrap(),
+            &[TOCTOU_CORRECT],
+            (111, 1),
+        )
     }
 }

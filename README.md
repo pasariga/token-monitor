@@ -49,14 +49,17 @@ as their plain counterparts. A plain copy takes precedence when both exist;
 duplicate copies involving compression in different directories report incomplete
 coverage because their logical
 lengths cannot be ranked using compressed file size; duplicate names are not merged. The
-collector validates ordinary Zstandard frames before importing records, including
-available checksums and declared sizes, then streams the decoded JSONL without
-writing a decompressed file. Initial or changed compressed files require two
-decode passes; unchanged files use cached physical size and timestamp. An
-interrupted validation is retried, and an invalid frame or unmatched old logical
-prefix marks collection incomplete without replaying previously indexed events
-(partial if usage is known, unavailable otherwise).
-Decoding has a 128 MiB window limit; unsupported frames are partial.
+collector streams ordinary Zstandard frames in a single pass (including available
+checksums and declared sizes) and commits newly indexed events and the logical
+cursor together only after the stream finishes. Failure, interruption, or a
+detected change in the opened file's size or modification time rolls back that
+scan's new events; the old cursor is retained. A retry therefore re-decodes
+the uncommitted part. A long compressed import may keep a database transaction
+open until the complete artifact has been checked. Unchanged files use cached
+physical size and timestamp. No plain-text temporary rollout is written.
+The handle's metadata detects observable in-place changes; it is not an immutable
+snapshot guarantee for a non-cooperating writer or changes hidden by timestamp
+resolution. Decoding has a 128 MiB window limit; unsupported frames are partial.
 
 Re-scanning the same index is not a historical correction. To independently
 recalculate available history, keep the old database and scan into a separate
