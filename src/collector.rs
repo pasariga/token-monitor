@@ -945,17 +945,40 @@ fn compressed_rollout(path: &Path) -> bool {
 // The decoder is pure Rust (no new C compiler prerequisite on Windows).
 // Support consecutive ordinary frames; each frame must finish and, when a
 // checksum/content size is present, match it before the next frame begins.
+type ZstdFrame<R> = ruzstd::decoding::StreamingDecoder<
+    io::Chain<io::Cursor<[u8; 5]>, R>,
+    ruzstd::decoding::FrameDecoder,
+>;
+
 struct ZstdFrames<R: BufRead> {
-    frame: Option<ruzstd::decoding::StreamingDecoder<R, ruzstd::decoding::FrameDecoder>>,
+    frame: Option<ZstdFrame<R>>,
+    expected_size: Option<u64>,
     frame_bytes: u64,
 }
 impl<R: BufRead> ZstdFrames<R> {
+    fn start_frame(mut reader: R) -> io::Result<(ZstdFrame<R>, Option<u64>)> {
+        // ruzstd returns 0 both for an absent content size and a declared
+        // zero. The fifth byte is the ordinary frame descriptor: the size
+        // field is present if either size flag (bits 7-6) or the single
+        // segment flag (bit 5) is set. Replay the prefix to the decoder so
+        // it still validates and parses the entire header.
+        let mut prefix = [0; 5];
+        reader.read_exact(&mut prefix)?;
+        let has_size = prefix[4] & 0xe0 != 0;
+        let frame = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+            io::Cursor::new(prefix).chain(reader),
+            128 * 1024 * 1024,
+        )
+        .map_err(io::Error::other)?;
+        let expected_size = has_size.then(|| frame.decoder.content_size());
+        Ok((frame, expected_size))
+    }
+
     fn new(reader: R) -> io::Result<Self> {
-        let frame =
-            ruzstd::decoding::StreamingDecoder::new_with_max_window_size(reader, 128 * 1024 * 1024)
-                .map_err(io::Error::other)?;
+        let (frame, expected_size) = Self::start_frame(reader)?;
         Ok(Self {
             frame: Some(frame),
+            expected_size,
             frame_bytes: 0,
         })
     }
@@ -975,8 +998,9 @@ impl<R: BufRead> Read for ZstdFrames<R> {
                 return Ok(n);
             }
             if !frame.decoder.is_finished()
-                || (frame.decoder.content_size() != 0
-                    && frame.decoder.content_size() != self.frame_bytes)
+                || self
+                    .expected_size
+                    .is_some_and(|size| size != self.frame_bytes)
                 || frame
                     .decoder
                     .get_checksum_from_data()
@@ -989,17 +1013,13 @@ impl<R: BufRead> Read for ZstdFrames<R> {
                     "incomplete compressed rollout frame",
                 ));
             }
-            let mut reader = self.frame.take().unwrap().into_inner();
+            let (_, mut reader) = self.frame.take().unwrap().into_inner().into_inner();
             if reader.fill_buf()?.is_empty() {
                 return Ok(0);
             }
-            self.frame = Some(
-                ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
-                    reader,
-                    128 * 1024 * 1024,
-                )
-                .map_err(io::Error::other)?,
-            );
+            let (next, expected_size) = Self::start_frame(reader)?;
+            self.frame = Some(next);
+            self.expected_size = expected_size;
             self.frame_bytes = 0;
         }
     }
@@ -1569,6 +1589,71 @@ mod tests {
             plain,
             packed,
         ))
+    }
+
+    #[test]
+    fn compressed_declared_zero_size_is_not_an_unknown_size() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        // Preserve the original blocks and checksum while changing only the
+        // frame descriptor and its declared content size. The one KiB
+        // window is large enough for this 459-byte fixture.
+        assert_eq!(&PACKED[..7], &[0x28, 0xb5, 0x2f, 0xfd, 0x64, 0xcb, 0]);
+        let mut zero = PACKED[..4].to_vec();
+        zero.extend_from_slice(&[0x84, 0, 0, 0, 0, 0]);
+        zero.extend_from_slice(&PACKED[7..]);
+        let mut unknown = PACKED[..4].to_vec();
+        unknown.extend_from_slice(&[0x04, 0]);
+        unknown.extend_from_slice(&PACKED[7..]);
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        fs::write(&packed, &zero)?;
+        let corrupt = core.refresh(|| true)?;
+        assert_eq!(corrupt.codex.events, 0);
+        assert!(core.health[Source::Codex as usize].partial);
+        fs::write(&packed, &unknown)?;
+        let valid = core.refresh(|| true)?;
+        assert_eq!(valid.codex.lifetime, Some(160));
+        assert_eq!(valid.codex.coverage, Coverage::Available);
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_zero_length_frame_and_per_frame_size_validation() -> Result<()> {
+        // The ordinary empty frame has a known zero size and an empty final
+        // raw block. A subsequent ordinary frame must still be decoded.
+        let empty = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0, 1, 0, 0];
+        let mut concat = PACKED[..4].to_vec();
+        concat.extend_from_slice(&[0x04, 0]);
+        concat.extend_from_slice(&PACKED[7..]);
+        concat.extend_from_slice(&empty);
+        let mut valid = concat.clone();
+        valid.extend_from_slice(PACKED);
+        let mut output = Vec::new();
+        ZstdFrames::new(BufReader::with_capacity(1, io::Cursor::new(valid.clone())))?
+            .read_to_end(&mut output)?;
+        assert_eq!(output, [PLAIN, PLAIN].concat());
+
+        // The size-presence flag must be recalculated across frame boundaries.
+        concat.extend_from_slice(&PACKED[..4]);
+        concat.extend_from_slice(&[0x84, 0, 0, 0, 0, 0]);
+        concat.extend_from_slice(&PACKED[7..]);
+        let mut output = Vec::new();
+        assert!(
+            ZstdFrames::new(BufReader::with_capacity(1, io::Cursor::new(concat)))?
+                .read_to_end(&mut output)
+                .is_err()
+        );
+
+        // A partial subsequent magic/descriptor is not successful EOF.
+        for len in 1..5 {
+            let mut truncated = valid.clone();
+            truncated.extend_from_slice(&PACKED[..len]);
+            assert!(
+                ZstdFrames::new(BufReader::with_capacity(1, io::Cursor::new(truncated)))?
+                    .read_to_end(&mut Vec::new())
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]
