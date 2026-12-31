@@ -8,6 +8,8 @@ pub struct Usage {
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
     total_tokens: Option<i64>,
+    cached_input_tokens: Option<i64>,
+    reasoning_output_tokens: Option<i64>,
 }
 
 impl Usage {
@@ -22,6 +24,23 @@ impl Usage {
         self.total_tokens
             .and_then(count)
             .or_else(|| self.cumulative())
+    }
+
+    fn is_explicit_zero(&self) -> bool {
+        self.input_tokens == Some(0) && self.output_tokens == Some(0) && self.has_only_zero_fields()
+    }
+
+    fn has_only_zero_fields(&self) -> bool {
+        [
+            self.input_tokens,
+            self.output_tokens,
+            self.total_tokens,
+            self.cached_input_tokens,
+            self.reasoning_output_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|value| value == 0)
     }
 
     fn is_context_fill(&self) -> bool {
@@ -86,12 +105,15 @@ struct Rollout {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CodexState {
+    accounting_version: u8,
+    legacy_history: bool,
     session: String,
     model: Option<String>,
     forked: bool,
     floor: Option<i64>,
     cumulative: Option<i64>,
     last_count: Option<(String, i64)>,
+    latest_count_timestamp: Option<String>,
     pending: Vec<(i64, i64)>,
     compacted: bool,
     observed: bool,
@@ -106,6 +128,35 @@ pub struct Event {
 }
 
 impl CodexState {
+    // Cursors produced before the explicit-zero fix may have discarded a
+    // counter epoch. Keep their indexed events, but report uncertain coverage.
+    pub fn prepare_cursor(&mut self, resumed: bool) -> bool {
+        self.legacy_history |= resumed && self.accounting_version != 1;
+        self.partial |= self.legacy_history;
+        self.accounting_version = 1;
+        self.legacy_history
+    }
+
+    pub fn mark_legacy_history(&mut self) {
+        self.legacy_history = true;
+        self.partial = true;
+    }
+
+    fn later_count(&self, timestamp: &str) -> bool {
+        self.latest_count_timestamp.as_ref().is_some_and(|stamp| {
+            DateTime::parse_from_rfc3339(stamp)
+                .ok()
+                .zip(DateTime::parse_from_rfc3339(timestamp).ok())
+                .is_some_and(|(old, now)| now > old)
+        })
+    }
+
+    fn note_count(&mut self, timestamp: &str) {
+        if self.latest_count_timestamp.is_none() || self.later_count(timestamp) {
+            self.latest_count_timestamp = Some(timestamp.to_owned());
+        }
+    }
+
     pub fn consume(&mut self, line: &[u8], fallback: &str) -> Vec<Event> {
         let mut events = Vec::new();
         let row: Rollout = match serde_json::from_slice(line) {
@@ -206,8 +257,37 @@ impl CodexState {
             return events;
         }
         let previous = self.cumulative;
+        // A complete, explicit zero snapshot starts a new counter epoch.
+        // A later nonzero decrease alone is not evidence of a reset. Require
+        // chronology at full RFC3339 precision and no contradictory last usage.
+        let explicit_reset = previous.is_some_and(|old| old > 0)
+            && info
+                .total_token_usage
+                .as_ref()
+                .is_some_and(Usage::is_explicit_zero)
+            && info
+                .last_token_usage
+                .as_ref()
+                .is_none_or(|usage| usage.reported() == Some(0) && usage.has_only_zero_fields())
+            && self.later_count(&row.timestamp);
+        if explicit_reset {
+            self.observed = true;
+            self.cumulative = Some(0);
+            self.last_count = Some((row.timestamp.clone(), 0));
+            self.note_count(&row.timestamp);
+            // The previously counted response events remain valid, but must
+            // not be paired with cumulative increments from the new epoch.
+            self.pending.clear();
+            self.compacted = false;
+            return events;
+        }
         let (delta, undated) = match (previous, current) {
             (Some(old), Some(now)) if now >= old => (now - old, 0),
+            (Some(old), Some(0)) if old > 0 => {
+                // A stale or incomplete zero is not a proven epoch boundary.
+                self.partial = true;
+                return events;
+            }
             (Some(_), Some(now)) if Some(now) == last || self.compacted => {
                 (last.filter(|v| *v <= now).unwrap_or(now), 0)
             }
@@ -265,6 +345,7 @@ impl CodexState {
                 });
             }
         }
+        self.note_count(&row.timestamp);
         events
     }
 
@@ -437,4 +518,198 @@ fn walk_wire<'a>(mut buf: &'a [u8], mut field: impl FnMut(usize, u64, &'a [u8]))
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn count(stamp: &str, usage: Value, last: Option<Value>) -> Value {
+        let mut info = json!({"total_token_usage": usage});
+        if let Some(last) = last {
+            info["last_token_usage"] = last;
+        }
+        json!({"type": "event_msg", "timestamp": stamp,
+            "payload": {"type": "token_count", "info": info}})
+    }
+
+    fn use_count(input: i64, output: i64) -> Value {
+        json!({"input_tokens": input, "output_tokens": output,
+            "cached_input_tokens": 0, "reasoning_output_tokens": 0})
+    }
+
+    fn feed(state: &mut CodexState, value: Value) -> i64 {
+        state
+            .consume(value.to_string().as_bytes(), "synthetic")
+            .iter()
+            .map(|event| event.tokens)
+            .sum()
+    }
+
+    const OLD: &str = "2026-01-01T00:00:00.900Z";
+    const RESET: &str = "2026-01-01T00:00:00.950Z";
+    const NEW: &str = "2026-01-01T00:00:01.000Z";
+
+    #[test]
+    fn explicit_zero_epoch_survives_serde_and_counts_new_total() {
+        let mut state = CodexState::default();
+        assert!(!state.prepare_cursor(false));
+        assert_eq!(
+            feed(&mut state, count(OLD, use_count(1000, 100), None)),
+            1100
+        );
+        assert_eq!(feed(&mut state, count(RESET, use_count(0, 0), None)), 0);
+        assert!(!state.partial);
+        let mut state: CodexState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(!state.prepare_cursor(true));
+        assert_eq!(feed(&mut state, count(NEW, use_count(900, 60), None)), 960);
+        assert!(!state.partial);
+    }
+
+    #[test]
+    fn ambiguous_zero_never_lowers_previous_watermark() {
+        let cases = [
+            ("2026-01-01T00:00:00.100Z", use_count(0, 0), None),
+            (
+                "2026-01-01T08:00:00.900+08:00",
+                use_count(0, 0),
+                Some(json!({"total_tokens":0})),
+            ),
+            (RESET, json!({"total_tokens":0}), None),
+            (
+                RESET,
+                json!({"input_tokens":0,"output_tokens":0,"cached_input_tokens":1}),
+                None,
+            ),
+            (
+                RESET,
+                json!({"input_tokens":0,"output_tokens":0,"reasoning_output_tokens":1}),
+                None,
+            ),
+            (
+                RESET,
+                use_count(0, 0),
+                Some(json!({"total_tokens":0,"input_tokens":1})),
+            ),
+            (RESET, use_count(0, 0), Some(json!({"total_tokens":1}))),
+            (
+                RESET,
+                json!({"input_tokens":0,"output_tokens":0,"total_tokens":-1}),
+                None,
+            ),
+            (RESET, use_count(900, 60), None),
+        ];
+        for (stamp, usage, last) in cases {
+            let mut state = CodexState::default();
+            assert_eq!(
+                feed(&mut state, count(OLD, use_count(1000, 100), None)),
+                1100
+            );
+            assert_eq!(feed(&mut state, count(stamp, usage, last)), 0);
+            assert!(state.partial, "{stamp}");
+            assert_eq!(
+                feed(&mut state, count(NEW, use_count(1100, 100), None)),
+                100
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_order_equal_nonzero_cannot_move_latest_time_backwards() {
+        let mut state = CodexState::default();
+        state.prepare_cursor(false);
+        assert_eq!(
+            feed(&mut state, count(OLD, use_count(1000, 100), None)),
+            1100
+        );
+        assert_eq!(
+            feed(
+                &mut state,
+                count("2026-01-01T00:00:00.100Z", use_count(1000, 100), None)
+            ),
+            0
+        );
+        assert_eq!(
+            feed(
+                &mut state,
+                count(
+                    "2026-01-01T00:00:00.500Z",
+                    use_count(0, 0),
+                    Some(json!({"total_tokens":0}))
+                )
+            ),
+            0
+        );
+        assert!(state.partial);
+        assert_eq!(feed(&mut state, count(NEW, use_count(1200, 0), None)), 100);
+    }
+
+    #[test]
+    fn accepted_last_only_updates_latest_time() {
+        let mut state = CodexState::default();
+        assert_eq!(
+            feed(
+                &mut state,
+                count("2026-01-01T00:00:00.100Z", use_count(1000, 100), None)
+            ),
+            1100
+        );
+        assert_eq!(
+            feed(
+                &mut state,
+                count(OLD, Value::Null, Some(json!({"total_tokens":100})))
+            ),
+            100
+        );
+        assert_eq!(
+            feed(
+                &mut state,
+                count("2026-01-01T00:00:00.500Z", use_count(0, 0), None)
+            ),
+            0
+        );
+        assert!(state.partial);
+        assert_eq!(feed(&mut state, count(NEW, use_count(1250, 0), None)), 50);
+    }
+
+    #[test]
+    fn reset_does_not_pair_an_old_epoch_response() {
+        let mut state = CodexState::default();
+        assert_eq!(feed(&mut state, count(OLD, use_count(90, 10), None)), 100);
+        assert_eq!(
+            feed(
+                &mut state,
+                json!({"type": "token_usage_record", "timestamp": OLD,
+            "payload": {"response_id": "old", "usage": {"total_tokens":100}}})
+            ),
+            100
+        );
+        assert_eq!(feed(&mut state, count(RESET, use_count(0, 0), None)), 0);
+        assert_eq!(
+            feed(
+                &mut state,
+                count(NEW, use_count(90, 10), Some(json!({"total_tokens":100})))
+            ),
+            100
+        );
+        assert!(!state.partial);
+    }
+
+    #[test]
+    fn old_cursor_is_partial_and_missing_old_time_cannot_prove_reset() {
+        let mut state: CodexState = serde_json::from_value(json!({
+            "session":"synthetic", "cumulative":1100, "observed":true
+        }))
+        .unwrap();
+        assert!(state.prepare_cursor(true));
+        assert!(state.partial);
+        let mut state: CodexState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(state.prepare_cursor(true)); // Sticky for another restart.
+        assert_eq!(feed(&mut state, count(RESET, use_count(0, 0), None)), 0);
+        assert_eq!(feed(&mut state, count(NEW, use_count(1200, 0), None)), 100);
+        assert!(state.partial);
+    }
 }

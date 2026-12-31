@@ -408,6 +408,7 @@ impl Collector {
         keep_running: &impl Fn() -> bool,
     ) -> Result<Option<Health>> {
         let mut cursor = self.cursor(&input.key)?;
+        let legacy = source == Source::Codex && cursor.codex.prepare_cursor(cursor.offset > 0);
         let size = input.metadata.len();
         let modified = modified(&input.metadata);
         if modified != 0 && cursor.size == size && cursor.modified == modified {
@@ -422,6 +423,12 @@ impl Collector {
             || (cursor.offset > 0 && cursor.seal != seal(&mut file, cursor.offset)?)
         {
             cursor = Cursor::default();
+            if source == Source::Codex {
+                cursor.codex.prepare_cursor(false);
+                if legacy {
+                    cursor.codex.mark_legacy_history();
+                }
+            }
         }
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         reader.seek(SeekFrom::Start(cursor.offset))?;
@@ -1215,6 +1222,52 @@ mod tests {
             core.snapshot_for(tomorrow, &offset, false)?.codex.today,
             Some(0)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn old_cursor_preserves_indexed_events_and_reports_partial() -> Result<()> {
+        let root = Sandbox::create();
+        let home = root.0.join("codex");
+        let sessions = home.join("sessions");
+        let data = root.0.join("data");
+        fs::create_dir_all(&sessions)?;
+        let name = "rollout-synthetic-legacy.jsonl";
+        let file = sessions.join(name);
+        append(&file, &count("2026-01-01T00:00:00Z", 100, 100));
+        let sources = Sources {
+            codex: vec![home],
+            ..Sources::default()
+        };
+        {
+            let mut monitor = Collector::open(&data, sources.clone())?;
+            assert_eq!(monitor.refresh(|| true)?.codex.lifetime, Some(100));
+            let mut state: serde_json::Value = serde_json::from_str(&monitor.db.query_row(
+                "SELECT state FROM cursors WHERE key=?1",
+                [format!("C:{name}")],
+                |r| r.get::<_, String>(0),
+            )?)?;
+            let codex = state["codex"].as_object_mut().unwrap();
+            for field in [
+                "accounting_version",
+                "legacy_history",
+                "latest_count_timestamp",
+            ] {
+                codex.remove(field);
+            }
+            monitor.db.execute(
+                "UPDATE cursors SET state=?1 WHERE key=?2",
+                params![state.to_string(), format!("C:{name}")],
+            )?;
+        }
+        let mut monitor = Collector::open(&data, sources)?;
+        let snapshot = monitor.refresh(|| true)?.codex;
+        assert_eq!(snapshot.lifetime, Some(100));
+        assert_eq!(snapshot.coverage, Coverage::Partial);
+        append(&file, &count("2026-01-01T00:00:01Z", 125, 25));
+        let snapshot = monitor.refresh(|| true)?.codex;
+        assert_eq!(snapshot.lifetime, Some(125));
+        assert_eq!(snapshot.coverage, Coverage::Partial);
         Ok(())
     }
 
