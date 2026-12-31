@@ -30,6 +30,20 @@ created before this fix may already contain incorrect historical totals:
 resuming an old cursor for an available file reports partial coverage and
 retains existing events. This does not classify all legacy indexed events,
 including files no longer available.
+New scans retain the first parsed SessionMeta as the owning thread; copied later
+metadata cannot replace it. A damaged or skipped prefix can leave ownership
+unknown. Explicit thread-owned records are not counted without a verified
+owner. Previously indexed cursors may already carry the wrong owner and remain
+partial; their explicit thread-owned records are not attributed on resume.
+This does not establish ownership for legacy counts or records without an
+owner field.
+
+If a legacy cursor's saved prefix no longer matches, the collector keeps its
+existing indexed events and stops reading that file, including future appends.
+Coverage stays partial; use a separate new index to recover available history.
+A timestamp-only change with an intact seal is not replayed. The seal samples
+the end of the prefix, not the entire file.
+
 Re-scanning the same index is not a historical correction. To independently
 recalculate available history, keep the old database and scan into a separate
 new index; logs no longer available cannot be recovered.
