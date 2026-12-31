@@ -16,7 +16,7 @@ Use the period tabs to switch between today, this month, last month and lifetime
 
 | Client | Source and accounting |
 | --- | --- |
-| Codex | Active and archived rollout JSONL. Response IDs deduplicate usage. Legacy cumulative records fill missing totals. Cache is included in input and reasoning is included in output. |
+| Codex | Active and archived rollout JSONL and Zstandard-compressed `rollout-*.jsonl.zst`. Response IDs deduplicate usage. Legacy cumulative records fill missing totals. Cache is included in input and reasoning is included in output. |
 | Antigravity | Local planner transcripts with conversation, step and time deduplication. A read-only fallback handles closed conversation databases. Cache reads and separate writes are added once. |
 | Claude Code | Assistant records in the local projects directory. Streaming repeats of the same message settle at the highest valid total. Normal input, cache reads, cache creation and output are counted once. |
 | Gemini CLI | Local session JSON and JSONL under `.gemini/tmp`. Uses the recorded per-message total, which already accounts for cached prompt tokens. |
@@ -43,6 +43,20 @@ existing indexed events and stops reading that file, including future appends.
 Coverage stays partial; use a separate new index to recover available history.
 A timestamp-only change with an intact seal is not replayed. The seal samples
 the end of the prefix, not the entire file.
+
+Compressed Codex rollouts use the same logical filename and JSONL byte cursor
+as their plain counterparts. A plain copy takes precedence when both exist;
+duplicate copies involving compression in different directories report incomplete
+coverage because their logical
+lengths cannot be ranked using compressed file size; duplicate names are not merged. The
+collector validates ordinary Zstandard frames before importing records, including
+available checksums and declared sizes, then streams the decoded JSONL without
+writing a decompressed file. Initial or changed compressed files require two
+decode passes; unchanged files use cached physical size and timestamp. An
+interrupted validation is retried, and an invalid frame or unmatched old logical
+prefix marks collection incomplete without replaying previously indexed events
+(partial if usage is known, unavailable otherwise).
+Decoding has a 128 MiB window limit; unsupported frames are partial.
 
 Re-scanning the same index is not a historical correction. To independently
 recalculate available history, keep the old database and scan into a separate

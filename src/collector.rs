@@ -105,6 +105,7 @@ struct Cursor {
     size: u64,
     modified: u64,
     seal: u64,
+    compressed: bool,
     codex: CodexState,
     legacy_rewrite_blocked: bool,
     observed: bool,
@@ -408,11 +409,15 @@ impl Collector {
         source: Source,
         keep_running: &impl Fn() -> bool,
     ) -> Result<Option<Health>> {
+        if source == Source::Codex && compressed_rollout(&input.path) {
+            return self.scan_compressed_codex(input, keep_running);
+        }
         let mut cursor = self.cursor(&input.key)?;
         let legacy = source == Source::Codex && cursor.codex.prepare_cursor(cursor.offset > 0);
         let size = input.metadata.len();
         let modified = modified(&input.metadata);
-        if modified != 0 && cursor.size == size && cursor.modified == modified {
+        if !cursor.compressed && modified != 0 && cursor.size == size && cursor.modified == modified
+        {
             return Ok(Some(file_health(&cursor, source)));
         }
         let mut file = File::open(&input.path)?;
@@ -423,6 +428,16 @@ impl Collector {
         // that safely. Keep the old events and require a separate fresh index.
         let prefix_changed = cursor.offset > size
             || (cursor.offset > 0 && cursor.seal != seal(&mut file, cursor.offset)?);
+        // A materialized compressed rollout may have been rewritten. Do not
+        // replay it under changed event keys; retain the previously indexed prefix.
+        if source == Source::Codex && cursor.compressed && prefix_changed {
+            cursor.partial = true;
+            cursor.codex.partial = true;
+            let tx = self.db.transaction()?;
+            save(&tx, &input.key, &cursor)?;
+            tx.commit()?;
+            return Ok(Some(file_health(&cursor, source)));
+        }
         if source == Source::Codex && (cursor.legacy_rewrite_blocked || (legacy && prefix_changed))
         {
             cursor.legacy_rewrite_blocked = true;
@@ -437,6 +452,7 @@ impl Collector {
         }
         if source == Source::Codex
             && legacy
+            && !cursor.compressed
             && cursor.offset > 0
             && cursor.offset == size
             && cursor.size == size
@@ -455,7 +471,11 @@ impl Collector {
         // Retain stats across archival moves or rewrites. Verify the saved end
         // of the parsed prefix before resuming from it.
         if prefix_changed
-            || (!legacy && cursor.offset > 0 && cursor.size == size && cursor.modified != modified)
+            || (!legacy
+                && !cursor.compressed
+                && cursor.offset > 0
+                && cursor.size == size
+                && cursor.modified != modified)
         {
             cursor = Cursor::default();
             if source == Source::Codex {
@@ -465,6 +485,18 @@ impl Collector {
                 }
             }
         }
+        if cursor.compressed && cursor.offset == size {
+            // A completed compressed cursor now refers to identical logical
+            // bytes in a plain file. Persist the representation even with no append.
+            cursor.compressed = false;
+            cursor.size = size;
+            cursor.modified = modified;
+            let tx = self.db.transaction()?;
+            save(&tx, &input.key, &cursor)?;
+            tx.commit()?;
+            return Ok(Some(file_health(&cursor, source)));
+        }
+        cursor.compressed = false;
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         reader.seek(SeekFrom::Start(cursor.offset))?;
         let mut line = Vec::with_capacity(4096);
@@ -539,6 +571,133 @@ impl Collector {
             }
         }
         Ok(Some(file_health(&cursor, source)))
+    }
+
+    // A compressed rollout is a stream of logical JSONL bytes. Its physical
+    // length is used only as a scan fingerprint, never as a logical cursor.
+    fn scan_compressed_codex(
+        &mut self,
+        input: &Input,
+        keep_running: &impl Fn() -> bool,
+    ) -> Result<Option<Health>> {
+        let mut cursor = self.cursor(&input.key)?;
+        cursor.codex.prepare_cursor(cursor.offset > 0);
+        let mut file = File::open(&input.path)?;
+        let metadata = file.metadata()?;
+        let size = metadata.len();
+        let modified_at = modified(&metadata);
+        if cursor.legacy_rewrite_blocked {
+            return Ok(Some(file_health(&cursor, Source::Codex)));
+        }
+        if cursor.compressed
+            && modified_at != 0
+            && cursor.size == size
+            && cursor.modified == modified_at
+        {
+            return Ok(Some(file_health(&cursor, Source::Codex)));
+        }
+        // Validate the complete immutable compressed artifact before any new
+        // events can commit. A damaged trailing frame must not admit events
+        // from an earlier decoded chunk of that artifact.
+        {
+            let mut validator = ZstdFrames::new(BufReader::with_capacity(64 * 1024, &mut file))?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                if !keep_running() {
+                    return Ok(None);
+                }
+                if validator.read(&mut buf)? == 0 {
+                    break;
+                }
+            }
+        }
+        let validated = file.metadata()?;
+        if validated.len() != size || modified(&validated) != modified_at {
+            return Err("compressed rollout changed during validation".into());
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let decoder = ZstdFrames::new(BufReader::with_capacity(64 * 1024, file))?;
+        let mut reader = RollingReader::new(decoder);
+        // Seek by decoding bounded chunks. Compare the same last-128-byte
+        // logical prefix seal used by the plain reader.
+        while reader.offset < cursor.offset {
+            if !keep_running() {
+                return Ok(None);
+            }
+            let remaining = cursor.offset - reader.offset;
+            let available = reader.fill_buf()?.len();
+            if available == 0 {
+                break;
+            }
+            reader.consume(available.min(remaining.min(usize::MAX as u64) as usize));
+        }
+        if reader.offset != cursor.offset || (cursor.offset != 0 && reader.seal() != cursor.seal) {
+            cursor.partial = true;
+            cursor.codex.partial = true;
+            let tx = self.db.transaction()?;
+            save(&tx, &input.key, &cursor)?;
+            tx.commit()?;
+            return Ok(Some(file_health(&cursor, Source::Codex)));
+        }
+        let mut line = Vec::with_capacity(4096);
+        let mut incomplete_tail = false;
+        loop {
+            if !keep_running() {
+                return Ok(None);
+            }
+            let start = cursor.offset;
+            let tx = self.db.transaction()?;
+            let mut at_end = false;
+            let mut paused = false;
+            while cursor.offset - start < CHUNK_BYTES {
+                match read_line(&mut reader, &mut line, Source::Codex, keep_running)? {
+                    Line::Done(bytes, oversized) => {
+                        cursor.offset += bytes;
+                        cursor.seal = reader.seal();
+                        if oversized {
+                            cursor.partial = true;
+                            cursor.codex.mark_uncertain_prefix();
+                        }
+                    }
+                    Line::End => {
+                        at_end = true;
+                        if reader.offset != cursor.offset {
+                            // The decoder ended with an unterminated logical line.
+                            // Do not commit those bytes as consumed.
+                            incomplete_tail = true;
+                        }
+                        break;
+                    }
+                    Line::Paused => {
+                        paused = true;
+                        break;
+                    }
+                }
+                if !line.is_empty() {
+                    for event in cursor.codex.consume(&line, &input.id) {
+                        insert(&tx, Source::Codex, event)?;
+                    }
+                }
+            }
+            cursor.compressed = true;
+            cursor.size = if at_end && !paused && reader.offset == cursor.offset && keep_running() {
+                size
+            } else {
+                0
+            };
+            cursor.modified = modified_at;
+            save(&tx, &input.key, &cursor)?;
+            tx.commit()?;
+            if paused || !keep_running() {
+                return Ok(None);
+            }
+            if at_end {
+                break;
+            }
+        }
+        let mut health = file_health(&cursor, Source::Codex);
+        health.partial |= incomplete_tail;
+        Ok(Some(health))
     }
 
     fn scan_gemini_snapshot(
@@ -768,15 +927,151 @@ fn insert_step(tx: &Transaction<'_>, id: &str, step: Step) -> Result<()> {
     )
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn needs_scan(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            (name.starts_with("rollout-")
+                && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")))
+                || name == "transcript_full.jsonl"
+                || name == "transcript.jsonl"
+                || name.ends_with(".db")
+                || name.ends_with(".db-wal")
+                || name.ends_with(".pb")
+                || name.ends_with(".jsonl")
+                || (name.starts_with("session-") && name.ends_with(".json"))
+        })
+}
+
+fn compressed_rollout(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl.zst"))
+}
+
+// The decoder is pure Rust (no new C compiler prerequisite on Windows).
+// Support consecutive ordinary frames; each frame must finish and, when a
+// checksum/content size is present, match it before the next frame begins.
+struct ZstdFrames<R: BufRead> {
+    frame: Option<ruzstd::decoding::StreamingDecoder<R, ruzstd::decoding::FrameDecoder>>,
+    frame_bytes: u64,
+}
+impl<R: BufRead> ZstdFrames<R> {
+    fn new(reader: R) -> io::Result<Self> {
+        let frame =
+            ruzstd::decoding::StreamingDecoder::new_with_max_window_size(reader, 128 * 1024 * 1024)
+                .map_err(io::Error::other)?;
+        Ok(Self {
+            frame: Some(frame),
+            frame_bytes: 0,
+        })
+    }
+}
+impl<R: BufRead> Read for ZstdFrames<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let Some(frame) = &mut self.frame else {
+                return Ok(0);
+            };
+            let n = frame.read(buf)?;
+            if n > 0 {
+                self.frame_bytes += n as u64;
+                return Ok(n);
+            }
+            if !frame.decoder.is_finished()
+                || (frame.decoder.content_size() != 0
+                    && frame.decoder.content_size() != self.frame_bytes)
+                || frame
+                    .decoder
+                    .get_checksum_from_data()
+                    .is_some_and(|checksum| {
+                        frame.decoder.get_calculated_checksum() != Some(checksum)
+                    })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete compressed rollout frame",
+                ));
+            }
+            let mut reader = self.frame.take().unwrap().into_inner();
+            if reader.fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+            self.frame = Some(
+                ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+                    reader,
+                    128 * 1024 * 1024,
+                )
+                .map_err(io::Error::other)?,
+            );
+            self.frame_bytes = 0;
+        }
+    }
+}
+
+// Track only the last 128 bytes actually consumed from BufRead, not bytes
+// prefetched by the decoder. An incomplete line never updates the saved seal.
+struct RollingReader<R: Read> {
+    reader: BufReader<R>,
+    tail: [u8; 128],
+    tail_len: usize,
+    offset: u64,
+}
+impl<R: Read> RollingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            reader: BufReader::with_capacity(64 * 1024, inner),
+            tail: [0; 128],
+            tail_len: 0,
+            offset: 0,
+        }
+    }
+    fn seal(&self) -> u64 {
+        seal_bytes(&self.tail[..self.tail_len])
+    }
+}
+impl<R: Read> Read for RollingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let available = self.fill_buf()?;
+        let len = available.len().min(buf.len());
+        buf[..len].copy_from_slice(&available[..len]);
+        self.consume(len);
+        Ok(len)
+    }
+}
+impl<R: Read> BufRead for RollingReader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.reader.fill_buf()
+    }
+    fn consume(&mut self, amount: usize) {
+        let bytes = &self.reader.buffer()[..amount];
+        let keep = self.tail.len().min(bytes.len());
+        let old_keep = self.tail_len.min(self.tail.len() - keep);
+        self.tail
+            .copy_within(self.tail_len - old_keep..self.tail_len, 0);
+        self.tail[old_keep..old_keep + keep].copy_from_slice(&bytes[bytes.len() - keep..]);
+        self.tail_len = old_keep + keep;
+        self.offset += amount as u64;
+        self.reader.consume(amount);
+    }
+}
+fn seal_bytes(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
 fn seal(file: &mut File, offset: u64) -> io::Result<u64> {
     let begin = offset.saturating_sub(128);
     let mut buffer = [0; 128];
     file.seek(SeekFrom::Start(begin))?;
     let sample = &mut buffer[..(offset - begin) as usize];
     file.read_exact(sample)?;
-    Ok(sample.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-    }))
+    Ok(seal_bytes(sample))
 }
 
 enum Line {
@@ -980,17 +1275,41 @@ fn find_codex(homes: &[PathBuf], health: &mut Health) -> Vec<Input> {
                         continue;
                     }
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    if !meta.is_file() || !name.starts_with("rollout-") || !name.ends_with(".jsonl")
+                    let compressed = name.ends_with(".jsonl.zst");
+                    if !meta.is_file()
+                        || !name.starts_with("rollout-")
+                        || !(name.ends_with(".jsonl") || compressed)
                     {
                         continue;
                     }
-                    let key = format!("C:{name}");
+                    let logical_name = name.strip_suffix(".zst").unwrap_or(&name);
+                    let key = format!("C:{logical_name}");
+                    if let Some((old, _)) = inputs.get(&key) {
+                        if (compressed_rollout(&old.path) || compressed)
+                            && old.path.parent() != path.parent()
+                        {
+                            // Sibling copies are an official Codex representation
+                            // of the same rollout. Across directories, we cannot
+                            // establish which logical prefix is longer using
+                            // compressed physical size alone.
+                            health.partial = true;
+                        }
+                    }
                     let replace = inputs.get(&key).is_none_or(|(old, old_active)| {
-                        (meta.len(), active, modified(&meta))
-                            > (old.metadata.len(), *old_active, modified(&old.metadata))
+                        let old_compressed = compressed_rollout(&old.path);
+                        if old_compressed != compressed {
+                            // Any already supported plain copy beats its compressed alias.
+                            !compressed
+                        } else if compressed {
+                            // Compressed sizes cannot establish logical prefix length.
+                            (active, modified(&meta)) > (*old_active, modified(&old.metadata))
+                        } else {
+                            (meta.len(), active, modified(&meta))
+                                > (old.metadata.len(), *old_active, modified(&old.metadata))
+                        }
                     });
                     if replace {
-                        let id = name.strip_suffix(".jsonl").unwrap();
+                        let id = logical_name.strip_suffix(".jsonl").unwrap();
                         let id = id
                             .get(id.len().saturating_sub(36)..)
                             .unwrap_or(id)
@@ -1116,6 +1435,35 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn watcher_recognizes_compressed_codex_without_widening_other_filters() {
+        for path in [
+            "sessions/rollout-example.jsonl",
+            "sessions/rollout-example.jsonl.zst",
+            "archived_sessions/rollout-example.jsonl.zst",
+            "project/transcript_full.jsonl",
+            "project/transcript.jsonl",
+            "project/claude-session.jsonl",
+            "conversations/example.db",
+            "conversations/example.db-wal",
+            "conversations/example.pb",
+            "chats/session-example.json",
+        ] {
+            assert!(needs_scan(Path::new(path)), "missed {path}");
+        }
+        for path in [
+            "project/other.jsonl.zst",
+            "project/rollout-example.zst",
+            "sessions/rollout-example.jsonl.zst.tmp",
+            "sessions/rollout-example.jsonl.zst.part",
+            "sessions/rollout-example.jsonl.zst.bak",
+            "chats/settings.json",
+            "README.md",
+        ] {
+            assert!(!needs_scan(Path::new(path)), "unexpected trigger {path}");
+        }
+    }
+
+    #[test]
     fn deduplicates_claude_stream_snapshots_and_separates_gemini_models() -> Result<()> {
         let temp =
             std::env::temp_dir().join(format!("token-monitor-adapters-{}", std::process::id()));
@@ -1203,6 +1551,178 @@ mod tests {
             .unwrap()
             .write_all(content.as_bytes())
             .unwrap();
+    }
+
+    const COMPRESSED_NAME: &str =
+        "rollout-2026-10-01T00-00-00-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl";
+    const PLAIN: &[u8] = include_bytes!("../tests/fixtures/codex_compressed/plain.jsonl");
+    const PACKED: &[u8] = include_bytes!("../tests/fixtures/codex_compressed/plain.zst");
+    const EXTENDED: &[u8] = include_bytes!("../tests/fixtures/codex_compressed/extended.jsonl");
+
+    fn compressed_setup() -> Result<(Sandbox, Sources, PathBuf, PathBuf)> {
+        let root = Sandbox::create();
+        let home = root.0.join("codex");
+        let live = home.join("sessions");
+        let archive = home.join("archived_sessions");
+        fs::create_dir_all(&live)?;
+        fs::create_dir_all(&archive)?;
+        let plain = live.join(COMPRESSED_NAME);
+        let packed = sidecar(&plain, ".zst");
+        Ok((
+            root,
+            Sources {
+                codex: vec![home],
+                ..Sources::default()
+            },
+            plain,
+            packed,
+        ))
+    }
+
+    #[test]
+    fn compressed_cold_warm_archive_materialize() -> Result<()> {
+        let (root, sources, plain, packed) = compressed_setup()?;
+        fs::write(&plain, PLAIN)?;
+        let mut core = Collector::open(&root.0.join("index"), sources.clone())?;
+        let baseline = core.refresh(|| true)?;
+        assert_eq!(baseline.codex.lifetime, Some(160));
+        fs::write(&packed, PACKED)?;
+        assert_eq!(core.refresh(|| true)?, baseline);
+        let archived = sources.codex[0]
+            .join("archived_sessions")
+            .join(packed.file_name().unwrap());
+        fs::rename(&packed, &archived)?;
+        fs::remove_file(&plain)?;
+        drop(core);
+        let mut core = Collector::open(&root.0.join("index"), sources.clone())?;
+        assert_eq!(core.refresh(|| true)?, baseline);
+        let mut cold = Collector::open(&root.0.join("cold"), sources.clone())?;
+        assert_eq!(cold.refresh(|| true)?, baseline);
+        fs::write(&plain, EXTENDED)?;
+        let updated = core.refresh(|| true)?;
+        assert_eq!(updated.codex.lifetime, Some(200));
+        assert_eq!(updated.codex.events, baseline.codex.events + 1);
+        assert_eq!(updated.codex.coverage, Coverage::Partial);
+        assert_eq!(core.refresh(|| true)?, updated);
+        fs::remove_file(archived)?;
+        assert_eq!(core.refresh(|| true)?.codex.coverage, Coverage::Available);
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_multiframe_and_prefix_conflict() -> Result<()> {
+        let (root, sources, plain, packed) = compressed_setup()?;
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/concat.zst"),
+        )?;
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let baseline = core.refresh(|| true)?;
+        assert_eq!(baseline.codex.lifetime, Some(200));
+        assert_eq!(baseline.codex.coverage, Coverage::Available);
+        fs::write(&plain, PLAIN)?;
+        let conflict = core.refresh(|| true)?;
+        assert_eq!(conflict.codex.lifetime, Some(200));
+        assert_eq!(conflict.codex.coverage, Coverage::Partial);
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_compressed_copies_report_uncertain_coverage() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(&packed, PACKED)?;
+        let archived = sources.codex[0]
+            .join("archived_sessions")
+            .join(packed.file_name().unwrap());
+        fs::write(
+            &archived,
+            include_bytes!("../tests/fixtures/codex_compressed/extended.zst"),
+        )?;
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let result = core.refresh(|| true)?;
+        assert_eq!(result.codex.lifetime, Some(160));
+        assert_eq!(result.codex.coverage, Coverage::Partial);
+        fs::remove_file(packed)?;
+        let result = core.refresh(|| true)?;
+        assert_eq!(result.codex.lifetime, Some(200));
+        assert_eq!(result.codex.coverage, Coverage::Available);
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_incomplete_tail_can_repair() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/no_newline.zst"),
+        )?;
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let incomplete = core.refresh(|| true)?;
+        assert_eq!(incomplete.codex.lifetime, Some(160));
+        assert_eq!(incomplete.codex.coverage, Coverage::Partial);
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/extended.zst"),
+        )?;
+        let complete = core.refresh(|| true)?;
+        assert_eq!(complete.codex.lifetime, Some(200));
+        assert_eq!(complete.codex.coverage, Coverage::Available);
+        Ok(())
+    }
+
+    #[test]
+    fn bad_large_frame_never_commits_new_events_and_recovers() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/large_checksum_mismatch.zst"),
+        )?;
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let corrupt = core.refresh(|| true)?;
+        assert_eq!(corrupt.codex.coverage, Coverage::Unavailable);
+        assert!(core.health[Source::Codex as usize].partial);
+        assert_eq!(corrupt.codex.events, 0);
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/large.zst"),
+        )?;
+        let good = core.refresh(|| true)?;
+        assert_eq!(good.codex.lifetime, Some(200));
+        assert_eq!(good.codex.coverage, Coverage::Available);
+        assert_eq!(core.refresh(|| true)?, good);
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_pause_resume_and_truncated_retry() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/truncated.zst"),
+        )?;
+        let mut core = Collector::open(&root.0.join("index"), sources.clone())?;
+        let truncated = core.refresh(|| true)?;
+        assert_eq!(truncated.codex.coverage, Coverage::Unavailable);
+        assert!(core.health[Source::Codex as usize].partial);
+        assert_eq!(truncated.codex.events, 0);
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/large.zst"),
+        )?;
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            core.refresh(|| {
+                calls.set(calls.get() + 1);
+                calls.get() < 150
+            })?
+            .interrupted
+        );
+        drop(core);
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let repaired = core.refresh(|| true)?;
+        assert_eq!(repaired.codex.lifetime, Some(200));
+        assert_eq!(repaired, core.refresh(|| true)?);
+        Ok(())
     }
 
     #[test]

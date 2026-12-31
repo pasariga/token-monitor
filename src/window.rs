@@ -1,5 +1,5 @@
 use crate::{
-    collector::{Collector, Coverage, Snapshot, Sources, Usage},
+    collector::{Collector, Coverage, Snapshot, Sources, Usage, needs_scan},
     data_dir,
 };
 mod preferences;
@@ -886,21 +886,6 @@ fn physical_available() -> Option<u64> {
         state.dwLength = mem::size_of::<MEMORYSTATUSEX>() as u32;
         (GlobalMemoryStatusEx(&mut state) != 0).then_some(state.ullAvailPhys)
     }
-}
-
-fn needs_scan(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name.starts_with("rollout-") && name.ends_with(".jsonl")
-                || name == "transcript_full.jsonl"
-                || name == "transcript.jsonl"
-                || name.ends_with(".db")
-                || name.ends_with(".db-wal")
-                || name.ends_with(".pb")
-                || name.ends_with(".jsonl")
-                || (name.starts_with("session-") && name.ends_with(".json"))
-        })
 }
 
 fn watch(sources: &Sources, changed: Arc<AtomicBool>) -> Option<notify::RecommendedWatcher> {

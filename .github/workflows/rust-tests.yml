@@ -21,3 +21,30 @@ jobs:
         run: cargo +1.101.0 test --locked
       - name: Build
         run: cargo +1.101.0 build --locked
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install Rust MSVC
+        run: rustup toolchain install 1.101.0-x86_64-pc-windows-msvc --profile minimal
+      - name: Test and build with Windows SQLite
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/Lib'
+          $sdk = Get-ChildItem -LiteralPath $kits -Directory |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'um/x64/winsqlite3.lib') -PathType Leaf } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          if (!$sdk) { throw 'Windows SDK winsqlite3.lib not found.' }
+          $imports = Join-Path $PWD 'target/windows-sqlite'
+          New-Item -ItemType Directory -Path $imports -Force | Out-Null
+          Copy-Item -LiteralPath (Join-Path $sdk.FullName 'um/x64/winsqlite3.lib') -Destination (Join-Path $imports 'sqlite3.lib') -Force
+          $env:SQLITE3_LIB_DIR = $imports
+          $env:SQLITE3_NO_PKG_CONFIG = '1'
+          $env:CARGO_ENCODED_RUSTFLAGS = @('-C', 'target-feature=+crt-static') -join [char]31
+          cargo +1.101.0-x86_64-pc-windows-msvc test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.101.0-x86_64-pc-windows-msvc build --locked --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
