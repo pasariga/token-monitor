@@ -50,12 +50,12 @@ db.close()
         return (Get-Content -LiteralPath $result -Raw | ConvertFrom-Json -AsHashtable)
     }
     $off = Scan 'generic'
-    if ($off.opencode_retained_total -ne $null -or $off.opencode.coverage -ne 'Unavailable' -or $off.codex.lifetime -ne 160) {
+    if ($off.interrupted -or $off.opencode_retained_total -ne $null -or $off.opencode.coverage -ne 'Unavailable' -or $off.codex.lifetime -ne 160) {
         throw 'Generic OpenCode variable unexpectedly enabled collection.'
     }
     $env:TOKEN_MONITOR_OPENCODE_DB = $db
     $on = Scan 'dedicated'
-    if ($on.interrupted -or $on.opencode_retained_total -ne 37 -or $on.opencode.coverage -ne 'Partial' -or $on.opencode.lifetime -ne $null -or $on.codex.lifetime -ne 160) {
+    if ($on.interrupted -or $on.opencode_retained_total -ne 37 -or $on.opencode.events -ne 1 -or $on.opencode_retained_by_model['openai/fixture'] -ne 37 -or $on.models.Contains('openai/fixture') -or $on.opencode.coverage -ne 'Partial' -or $on.opencode.lifetime -ne $null -or $on.codex.lifetime -ne 160) {
         throw 'Packaged OpenCode retained-view smoke failed.'
     }
     foreach ($group in $on.models.Values) {
