@@ -1,7 +1,8 @@
 param(
     [string]$Linker,
     [string]$WindowsSqliteLibrary,
-    [switch]$Test
+    [switch]$Test,
+    [string]$Toolchain = 'stable-x86_64-pc-windows-msvc'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,7 +33,7 @@ if (!$WindowsSqliteLibrary) {
         $env:LIB = "$sdk/um/x64;$sdk/ucrt/x64;$crt;$env:LIB"
         if (!$Linker) {
             $rustc = Join-Path (Split-Path $cargoPath) 'rustc.exe'
-            $sysroot = & $rustc +stable-x86_64-pc-windows-msvc --print sysroot
+            $sysroot = & $rustc "+$Toolchain" --print sysroot
             if ($LASTEXITCODE -ne 0) { throw 'Cannot locate the x64 MSVC Rust toolchain.' }
             $Linker = Join-Path $sysroot 'lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe'
         }
@@ -57,9 +58,9 @@ if ($Linker) { $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $Linker }
 Push-Location $project
 try {
     if ($Test) {
-        & $cargoPath +stable-x86_64-pc-windows-msvc test --locked
+        & $cargoPath "+$Toolchain" test --locked
     } else {
-        & $cargoPath +stable-x86_64-pc-windows-msvc build --locked --release
+        & $cargoPath "+$Toolchain" build --locked --release
     }
     if ($LASTEXITCODE -ne 0) { throw "Cargo exited with code $LASTEXITCODE." }
     if (!$Test) {
