@@ -18,6 +18,7 @@ const SNAP: usize = 111;
 const EXIT_ON_CLOSE: usize = 112;
 const CLIENT_FIRST: usize = 113;
 const MODEL: usize = 117;
+const OPENCODE_SCOPE: usize = 118;
 
 const OPACITIES: [u8; 5] = [82, 88, 92, 96, 100];
 const INTERVALS: [u32; 5] = [30, 60, 120, 300, 600];
@@ -245,7 +246,26 @@ unsafe fn populate(parent: HWND, state: &State) {
             Some(model) => labels.iter().position(|name| *name == model).unwrap_or(0),
             None => 0,
         };
-        combo(MODEL, "模型筛选", 410, &labels, selected);
+        combo(MODEL, "四源模型筛选", 410, &labels, selected);
+        let opencode_scope = control(
+            parent,
+            "BUTTON",
+            "独立显示 OpenCode（仅保留数据）",
+            OPENCODE_SCOPE,
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+            (20, 449, 339, 26),
+            dpi,
+        );
+        SendMessageW(
+            opencode_scope,
+            BM_SETCHECK,
+            if settings.opencode_scope {
+                BST_CHECKED
+            } else {
+                BST_UNCHECKED
+            } as usize,
+            0,
+        );
         control(
             parent,
             "BUTTON",
@@ -365,6 +385,7 @@ unsafe fn save_changes(hwnd: HWND, state: &State) {
             settings.snap_edges = checked(SNAP);
             settings.exit_on_close = checked(EXIT_ON_CLOSE);
             settings.clients_visible = std::array::from_fn(|i| checked(CLIENT_FIRST + i));
+            settings.opencode_scope = checked(OPENCODE_SCOPE);
             let model_index = selected(MODEL);
             settings.model = match model_index {
                 0 => None,

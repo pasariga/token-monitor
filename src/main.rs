@@ -3,6 +3,7 @@
 mod clients;
 mod collector;
 mod formats;
+mod opencode;
 #[cfg(windows)]
 mod window;
 

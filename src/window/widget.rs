@@ -29,6 +29,22 @@ impl Period {
         Self::LABELS[self as usize]
     }
 
+    fn scope_label(self, opencode: bool) -> &'static str {
+        if opencode && self == Self::Lifetime {
+            "保留合计"
+        } else {
+            self.label()
+        }
+    }
+
+    fn opencode_value(self, snapshot: &Snapshot) -> Option<i64> {
+        if self == Self::Lifetime {
+            snapshot.opencode_retained_total
+        } else {
+            self.value(snapshot.opencode)
+        }
+    }
+
     fn value(self, usage: Usage) -> Option<i64> {
         match self {
             Self::Today => usage.today,
@@ -435,6 +451,16 @@ fn number(value: Option<i64>, full: bool) -> String {
     group(value)
 }
 
+fn opencode_status(snapshot: &Snapshot, configured: bool) -> &'static str {
+    if !configured {
+        "未配置 TOKEN_MONITOR_OPENCODE_DB（绝对路径）"
+    } else if snapshot.opencode_retained_total.is_none() {
+        "部分数据 · 当前无可用记录"
+    } else {
+        "部分数据 · 非完整历史"
+    }
+}
+
 pub(super) unsafe fn paint(hwnd: HWND, state: &State) {
     unsafe {
         let mut ps = mem::zeroed::<PAINTSTRUCT>();
@@ -474,7 +500,18 @@ pub(super) unsafe fn paint(hwnd: HWND, state: &State) {
         }
 
         canvas.block((LEFT, 24, 6, 6), 3, p.codex);
-        canvas.text("Token Monitor", (31, 11, 233, 28), 15, 600, p.text, DT_LEFT);
+        canvas.text(
+            if prefs.opencode_scope {
+                "Token Monitor · OpenCode"
+            } else {
+                "Token Monitor"
+            },
+            (31, 11, 233, 28),
+            15,
+            600,
+            p.text,
+            DT_LEFT,
+        );
         canvas.text(
             "⚙",
             (WIDTH - 80, 11, 32, 28),
@@ -500,7 +537,7 @@ pub(super) unsafe fn paint(hwnd: HWND, state: &State) {
                 canvas.block((x + 2, TAB_Y + 2, TAB_W - 4, TAB_H - 4), 8, p.selected);
             }
             canvas.text(
-                period.label(),
+                period.scope_label(prefs.opencode_scope),
                 (x, TAB_Y, TAB_W, TAB_H),
                 12,
                 if active { 600 } else { 400 },
@@ -515,125 +552,186 @@ pub(super) unsafe fn paint(hwnd: HWND, state: &State) {
         } else {
             Period::Today
         };
-        let all = [
-            data.data.codex,
-            data.data.antigravity,
-            data.data.claude,
-            data.data.gemini,
-        ];
-        let selected = if let Some(model) = &prefs.model {
-            let model_usage = data.data.models.get(model).copied().unwrap_or_default();
-            std::array::from_fn(|i| {
-                if model_usage[i].events > 0 {
-                    model_usage[i]
-                } else if all[i].coverage != Coverage::Unavailable {
-                    Usage {
-                        today: Some(0),
-                        month: Some(0),
-                        previous_month: Some(0),
-                        lifetime: Some(0),
-                        coverage: all[i].coverage,
-                        ..Usage::default()
-                    }
-                } else {
-                    Usage::default()
-                }
-            })
-        } else {
-            all
-        };
-        let rows: Vec<_> = ["Codex", "Antigravity", "Claude Code", "Gemini CLI"]
-            .into_iter()
-            .zip(selected)
-            .zip([p.codex, p.agy, rgb(193, 137, 104), rgb(134, 167, 235)])
-            .enumerate()
-            .filter_map(|(i, ((name, usage), color))| {
-                prefs.clients_visible[i].then_some((name, usage, color))
-            })
-            .collect();
-        let sum = |range: Period| {
-            rows.iter()
-                .filter_map(|(_, usage, _)| range.value(*usage))
-                .reduce(i64::saturating_add)
-        };
-        let total = sum(period);
-        let other = sum(secondary);
         let full = prefs.full_numbers ^ state.full_override.get();
         let right = WIDTH - LEFT;
-        canvas.text(
-            prefs.model.as_deref().map_or("总 Token", |model| {
-                if model.is_empty() {
-                    "未知模型"
-                } else {
-                    model
-                }
-            }),
-            (LEFT, 85, 196, 19),
-            12,
-            400,
-            p.secondary,
-            DT_LEFT,
-        );
-        canvas.text(
-            &number(total, full),
-            (LEFT, 104, 205, 49),
-            36,
-            700,
-            p.text,
-            DT_LEFT,
-        );
-        canvas.text(
-            secondary.label(),
-            (247, 85, right - 247, 19),
-            12,
-            400,
-            p.subdued,
-            DT_RIGHT,
-        );
-        canvas.text(
-            &number(other, full),
-            (229, 110, right - 229, 32),
-            19,
-            600,
-            p.secondary,
-            DT_RIGHT,
-        );
-
-        let step = if rows.len() <= 2 { 32 } else { 22 };
-        for (i, &(name, usage, color)) in rows.iter().enumerate() {
-            let y = 151 + i as i32 * step;
-            canvas.block((LEFT, y + 8, 7, 7), 3, color);
-            canvas.text(name, (LEFT + 14, y, 124, 23), 14, 600, p.text, DT_LEFT);
-            if usage.coverage != Coverage::Available {
-                let label = if usage.coverage == Coverage::Partial {
-                    "部分"
-                } else {
-                    "无数据"
-                };
-                canvas.text(label, (143, y, 68, 23), 10, 400, p.subdued, DT_LEFT);
-            }
+        if prefs.opencode_scope {
+            let snapshot = &data.data;
             canvas.text(
-                &number(period.value(usage), full),
-                (214, y, right - 214, 23),
-                16,
+                "OpenCode · 仅保留数据",
+                (LEFT, 85, 196, 19),
+                12,
                 600,
+                p.secondary,
+                DT_LEFT,
+            );
+            canvas.text(
+                &number(period.opencode_value(snapshot), full),
+                (LEFT, 104, 205, 49),
+                36,
+                700,
                 p.text,
+                DT_LEFT,
+            );
+            canvas.text(
+                secondary.scope_label(true),
+                (247, 85, right - 247, 19),
+                12,
+                400,
+                p.subdued,
                 DT_RIGHT,
             );
-        }
-        let length = TAB_W * 4;
-        canvas.block((LEFT, 241, length, 4), 2, p.track);
-        if let Some(total) = total.filter(|total| *total > 0) {
-            let mut consumed: i128 = 0;
-            let mut offset = 0;
-            for (_, usage, color) in rows {
-                consumed += i128::from(period.value(usage).unwrap_or_default());
-                let end = (i128::from(length) * consumed / i128::from(total))
-                    .clamp(0, i128::from(length)) as i32;
-                if end > offset {
-                    canvas.block((LEFT + offset, 241, end - offset, 4), 2, color);
+            canvas.text(
+                &number(secondary.opencode_value(snapshot), full),
+                (229, 110, right - 229, 32),
+                19,
+                600,
+                p.secondary,
+                DT_RIGHT,
+            );
+            let status = opencode_status(snapshot, state.opencode_configured);
+            canvas.text(
+                status,
+                (LEFT, 155, right - LEFT, 22),
+                14,
+                600,
+                p.text,
+                DT_LEFT,
+            );
+            canvas.text(
+                "不计入原四源总数；不应用四源模型筛选",
+                (LEFT, 185, right - LEFT, 22),
+                12,
+                400,
+                p.secondary,
+                DT_LEFT,
+            );
+            canvas.text(
+                "删除或回退记录后，保留合计可能减少",
+                (LEFT, 211, right - LEFT, 22),
+                12,
+                400,
+                p.subdued,
+                DT_LEFT,
+            );
+        } else {
+            let all = [
+                data.data.codex,
+                data.data.antigravity,
+                data.data.claude,
+                data.data.gemini,
+            ];
+            let selected = if let Some(model) = &prefs.model {
+                let model_usage = data.data.models.get(model).copied().unwrap_or_default();
+                std::array::from_fn(|i| {
+                    if model_usage[i].events > 0 {
+                        model_usage[i]
+                    } else if all[i].coverage != Coverage::Unavailable {
+                        Usage {
+                            today: Some(0),
+                            month: Some(0),
+                            previous_month: Some(0),
+                            lifetime: Some(0),
+                            coverage: all[i].coverage,
+                            ..Usage::default()
+                        }
+                    } else {
+                        Usage::default()
+                    }
+                })
+            } else {
+                all
+            };
+            let rows: Vec<_> = ["Codex", "Antigravity", "Claude Code", "Gemini CLI"]
+                .into_iter()
+                .zip(selected)
+                .zip([p.codex, p.agy, rgb(193, 137, 104), rgb(134, 167, 235)])
+                .enumerate()
+                .filter_map(|(i, ((name, usage), color))| {
+                    prefs.clients_visible[i].then_some((name, usage, color))
+                })
+                .collect();
+            let sum = |range: Period| {
+                rows.iter()
+                    .filter_map(|(_, usage, _)| range.value(*usage))
+                    .reduce(i64::saturating_add)
+            };
+            let total = sum(period);
+            let other = sum(secondary);
+            canvas.text(
+                prefs.model.as_deref().map_or("总 Token", |model| {
+                    if model.is_empty() {
+                        "未知模型"
+                    } else {
+                        model
+                    }
+                }),
+                (LEFT, 85, 196, 19),
+                12,
+                400,
+                p.secondary,
+                DT_LEFT,
+            );
+            canvas.text(
+                &number(total, full),
+                (LEFT, 104, 205, 49),
+                36,
+                700,
+                p.text,
+                DT_LEFT,
+            );
+            canvas.text(
+                secondary.label(),
+                (247, 85, right - 247, 19),
+                12,
+                400,
+                p.subdued,
+                DT_RIGHT,
+            );
+            canvas.text(
+                &number(other, full),
+                (229, 110, right - 229, 32),
+                19,
+                600,
+                p.secondary,
+                DT_RIGHT,
+            );
+
+            let step = if rows.len() <= 2 { 32 } else { 22 };
+            for (i, &(name, usage, color)) in rows.iter().enumerate() {
+                let y = 151 + i as i32 * step;
+                canvas.block((LEFT, y + 8, 7, 7), 3, color);
+                canvas.text(name, (LEFT + 14, y, 124, 23), 14, 600, p.text, DT_LEFT);
+                if usage.coverage != Coverage::Available {
+                    let label = if usage.coverage == Coverage::Partial {
+                        "部分"
+                    } else {
+                        "无数据"
+                    };
+                    canvas.text(label, (143, y, 68, 23), 10, 400, p.subdued, DT_LEFT);
                 }
-                offset = end;
+                canvas.text(
+                    &number(period.value(usage), full),
+                    (214, y, right - 214, 23),
+                    16,
+                    600,
+                    p.text,
+                    DT_RIGHT,
+                );
+            }
+            let length = TAB_W * 4;
+            canvas.block((LEFT, 241, length, 4), 2, p.track);
+            if let Some(total) = total.filter(|total| *total > 0) {
+                let mut consumed: i128 = 0;
+                let mut offset = 0;
+                for (_, usage, color) in rows {
+                    consumed += i128::from(period.value(usage).unwrap_or_default());
+                    let end = (i128::from(length) * consumed / i128::from(total))
+                        .clamp(0, i128::from(length)) as i32;
+                    if end > offset {
+                        canvas.block((LEFT + offset, 241, end - offset, 4), 2, color);
+                    }
+                    offset = end;
+                }
             }
         }
         let footer = match data.status {
@@ -691,5 +789,46 @@ mod tests {
         }
         assert_eq!(number(Some(1_215_021_300), true), "1,215,021,300");
         assert_eq!(number(None, true), "—");
+    }
+}
+
+#[cfg(test)]
+mod opencode_scope_tests {
+    use super::*;
+
+    #[test]
+    fn status_distinguishes_explicit_config_and_unknown_count() {
+        let mut snapshot = Snapshot::default();
+        assert_eq!(
+            opencode_status(&snapshot, false),
+            "未配置 TOKEN_MONITOR_OPENCODE_DB（绝对路径）"
+        );
+        assert_eq!(
+            opencode_status(&snapshot, true),
+            "部分数据 · 当前无可用记录"
+        );
+        snapshot.opencode_retained_total = Some(10);
+        assert_eq!(opencode_status(&snapshot, true), "部分数据 · 非完整历史");
+    }
+
+    #[test]
+    fn retained_scope_never_reads_lifetime_as_historical_usage() {
+        let snapshot = Snapshot {
+            opencode: Usage {
+                today: Some(10),
+                month: Some(20),
+                previous_month: None,
+                lifetime: None,
+                coverage: Coverage::Partial,
+                events: 2,
+            },
+            opencode_retained_total: Some(30),
+            ..Snapshot::default()
+        };
+        assert_eq!(Period::Today.opencode_value(&snapshot), Some(10));
+        assert_eq!(Period::Lifetime.opencode_value(&snapshot), Some(30));
+        assert_eq!(Period::Lifetime.value(snapshot.opencode), None);
+        assert_eq!(Period::Lifetime.scope_label(true), "保留合计");
+        assert_eq!(Period::Lifetime.scope_label(false), "累计");
     }
 }

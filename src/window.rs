@@ -75,6 +75,8 @@ struct Settings {
     snap_edges: bool,
     clients_visible: [bool; 4],
     model: Option<String>,
+    // Independent retained-only scope; old four-source preferences stay intact.
+    opencode_scope: bool,
 }
 
 impl Default for Settings {
@@ -95,6 +97,7 @@ impl Default for Settings {
             snap_edges: true,
             clients_visible: [true; 4],
             model: None,
+            opencode_scope: false,
         }
     }
 }
@@ -144,6 +147,7 @@ struct State {
     preferences: Cell<HWND>,
     full_override: Cell<bool>,
     glass: Cell<bool>,
+    opencode_configured: bool,
 }
 
 thread_local! {
@@ -213,6 +217,7 @@ pub fn run() {
                 preferences: Cell::new(null_mut()),
                 full_override: Cell::new(false),
                 glass: Cell::new(false),
+                opencode_configured: Sources::local().opencode.is_some(),
             });
         });
         if RegisterClassW(&window_class) == 0 {
@@ -889,16 +894,53 @@ fn physical_available() -> Option<u64> {
 }
 
 fn watch(sources: &Sources, changed: Arc<AtomicBool>) -> Option<notify::RecommendedWatcher> {
+    let opencode_files = sources.opencode.as_ref().map(|path| {
+        ["", "-wal", "-shm", "-journal"].map(|suffix| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            std::path::PathBuf::from(name)
+        })
+    });
+    let opencode_parent = sources
+        .opencode
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf);
+    let legacy_roots: Vec<_> = sources
+        .codex
+        .iter()
+        .flat_map(|home| [home.join("sessions"), home.join("archived_sessions")])
+        .chain(
+            sources
+                .agy
+                .iter()
+                .flat_map(|home| [home.join("brain"), home.join("conversations")]),
+        )
+        .chain(sources.claude.iter().cloned())
+        .chain(sources.gemini.iter().cloned())
+        .collect();
+    let parent_for_filter = opencode_parent.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if event.as_ref().map_or(true, |event| {
             event.need_rescan()
-                || (!event.kind.is_access() && event.paths.iter().any(|path| needs_scan(path)))
+                || (!event.kind.is_access()
+                    && event.paths.iter().any(|path| {
+                        opencode_files
+                            .as_ref()
+                            .is_some_and(|files| files.iter().any(|file| file == path))
+                            || (needs_scan(path)
+                                && (parent_for_filter
+                                    .as_ref()
+                                    .is_none_or(|parent| path.parent() != Some(parent))
+                                    || legacy_roots.iter().any(|root| path.starts_with(root))))
+                    }))
         }) {
             changed.store(true, Ordering::Relaxed);
         }
     })
     .ok()?;
     let mut watched = 0;
+    let mut watched_roots = Vec::new();
     for (homes, children) in [
         (&sources.codex, ["sessions", "archived_sessions"]),
         (&sources.agy, ["brain", "conversations"]),
@@ -908,12 +950,24 @@ fn watch(sources: &Sources, changed: Arc<AtomicBool>) -> Option<notify::Recommen
                 let path = home.join(child);
                 if path.is_dir() && watcher.watch(&path, RecursiveMode::Recursive).is_ok() {
                     watched += 1;
+                    watched_roots.push(path);
                 }
             }
         }
     }
     for path in sources.claude.iter().chain(&sources.gemini) {
         if path.is_dir() && watcher.watch(path, RecursiveMode::Recursive).is_ok() {
+            watched += 1;
+            watched_roots.push(path.clone());
+        }
+    }
+    // Watch only the explicitly configured source's parent, non-recursively.
+    // SQLite's WAL/SHM creation and removal can change whether a scan is safe.
+    if let Some(parent) = opencode_parent {
+        if !watched_roots.iter().any(|root| parent.starts_with(root))
+            && parent.is_dir()
+            && watcher.watch(&parent, RecursiveMode::NonRecursive).is_ok()
+        {
             watched += 1;
         }
     }
@@ -1032,6 +1086,8 @@ fn worker(
 }
 
 fn data_needs_retry(snapshot: &Snapshot) -> bool {
+    // OpenCode is always retained-only/Partial, even following a successful scan.
+    // Its explicit source watcher and periodic scan handle refreshes instead.
     snapshot.codex.coverage == Coverage::Partial
         || snapshot.antigravity.coverage == Coverage::Partial
         || snapshot.claude.coverage == Coverage::Partial
@@ -1042,6 +1098,27 @@ fn data_needs_retry(snapshot: &Snapshot) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn legacy_settings_keep_four_source_preferences() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"clients_visible":[false,true,false,true],"period":"Month","model":"legacy","interval":120}"#,
+        ).unwrap();
+        assert_eq!(settings.clients_visible, [false, true, false, true]);
+        assert_eq!(settings.period, Period::Month);
+        assert_eq!(settings.model.as_deref(), Some("legacy"));
+        assert_eq!(settings.interval, 120);
+        assert!(!settings.opencode_scope);
+    }
+
+    #[test]
+    fn retained_partial_does_not_force_permanent_global_retry() {
+        let mut snapshot = Snapshot::default();
+        snapshot.opencode.coverage = Coverage::Partial;
+        assert!(!data_needs_retry(&snapshot));
+        snapshot.codex.coverage = Coverage::Partial;
+        assert!(data_needs_retry(&snapshot));
+    }
 
     #[test]
     fn memory_gate_pauses_below_two_gib_and_resumes_at_threshold() {

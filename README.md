@@ -1,6 +1,6 @@
 # Token Monitor
 
-A Windows 11 x64 desktop widget for local AI token usage. It reads Codex, Antigravity, Claude Code, and Gemini CLI session metadata.
+A Windows 11 x64 desktop widget for local AI token usage. It reads Codex, Antigravity, Claude Code, and Gemini CLI session metadata. An experimental, opt-in OpenCode 2.7.0 retained-data view is separate from these four clients.
 
 ![Token Monitor running on Windows with synthetic usage records](docs/widget.png)
 
@@ -10,7 +10,26 @@ The screenshot shows the actual Windows widget with synthetic records.
 
 Get **Setup.exe** or **Portable.zip** from the [latest release](https://github.com/pasariga/token-monitor/releases/latest). Setup installs per user and adds a Start menu entry. For portable use, extract the archive and double-click `TokenMonitor.exe`. Both use Windows' built-in SQLite, and both keep their index and preferences in `%LOCALAPPDATA%\TokenMonitor`. Release downloads are unsigned. Check `SHA256SUMS.txt` alongside the assets.
 
-Use the period tabs to switch between today, this month, last month and lifetime. Settings controls visible clients and the model filter, including **未知模型** (unknown model). Click a total to switch between compact K/M/B values and exact values. The UI is currently in Simplified Chinese. Close the widget to keep it in the tray. Startup is opt-in.
+Use the period tabs to switch between today, this month, last month and lifetime for the original four clients. Settings controls visible clients and their model filter, including **未知模型** (unknown model). Click a total to switch between compact K/M/B values and exact values. The UI is currently in Simplified Chinese. Close the widget to keep it in the tray. Startup is opt-in.
+
+## Experimental OpenCode v2 (retained data only)
+
+In builds with OpenCode support, fully exit Token Monitor, set `TOKEN_MONITOR_OPENCODE_DB`
+to the **absolute path of an OpenCode 2.7.0 SQLite database file**, then relaunch
+from that environment. In settings, enable **独立显示 OpenCode（仅保留数据）**.
+There is no automatic database discovery or support for older OpenCode
+schemas.
+
+The independent view reports only eligible settled rows still retained in the
+database. All results are partial, not historical lifetime usage, billing,
+or quota estimates, and never enter the original four-source totals. Copied
+fork history, unverifiable records, and possible Claude Code bridge duplicates
+are excluded. The retained total can decrease as records are changed or
+deleted. SQLite opens the database read-only, including committed WAL data, but
+may create and leave WAL/SHM sidecars, and update SHM lock bookkeeping, during ordinary read access.
+
+See [OpenCode configuration, accounting and JSON export](docs/opencode.md)
+for the PowerShell example, exact limitations, and disabling the feature.
 
 ## What the numbers represent
 
