@@ -91,6 +91,8 @@ try {
             CODEX_HOME = $codex
             CLAUDE_CONFIG_DIR = (Join-Path $profile '.claude')
             GEMINI_CLI_HOME = $profile
+            TOKEN_MONITOR_OPENCODE_DB = $null
+            OPENCODE_DB = $null
         }
         $saved = @{}
         foreach ($key in $vars.Keys) {

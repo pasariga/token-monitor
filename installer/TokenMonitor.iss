@@ -1,7 +1,7 @@
 [Setup]
 AppId=pasariga.TokenMonitor
 AppName=Token Monitor
-AppVersion=1.3.0
+AppVersion=1.4.0
 AppPublisher=pasariga
 DefaultDirName={localappdata}\Programs\Token Monitor
 DefaultGroupName=Token Monitor
@@ -10,7 +10,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.22000
 OutputDir=..\dist
-OutputBaseFilename=TokenMonitor-1.3.0-win-x64-Setup
+OutputBaseFilename=TokenMonitor-1.4.0-win-x64-Setup
 Compression=lzma2
 SolidCompression=yes
 UninstallDisplayIcon={app}\TokenMonitor.exe
