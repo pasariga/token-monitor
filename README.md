@@ -16,7 +16,7 @@ Use the period tabs to switch between today, this month, last month and lifetime
 
 | Client | Source and accounting |
 | --- | --- |
-| Codex | Active and archived rollout JSONL. Response IDs deduplicate usage. Legacy cumulative records fill missing totals. Cache is included in input and reasoning is included in output. |
+| Codex | Active and archived rollout JSONL and Zstandard-compressed `rollout-*.jsonl.zst`. Response IDs deduplicate usage. Legacy cumulative records fill missing totals. Cache is included in input and reasoning is included in output. |
 | Antigravity | Local planner transcripts with conversation, step and time deduplication. A read-only fallback handles closed conversation databases. Cache reads and separate writes are added once. |
 | Claude Code | Assistant records in the local projects directory. Streaming repeats of the same message settle at the highest valid total. Normal input, cache reads, cache creation and output are counted once. |
 | Gemini CLI | Local session JSON and JSONL under `.gemini/tmp`. Uses the recorded per-message total, which already accounts for cached prompt tokens. |
@@ -43,6 +43,23 @@ existing indexed events and stops reading that file, including future appends.
 Coverage stays partial; use a separate new index to recover available history.
 A timestamp-only change with an intact seal is not replayed. The seal samples
 the end of the prefix, not the entire file.
+
+Compressed Codex rollouts use the same logical filename and JSONL byte cursor
+as their plain counterparts. A plain copy takes precedence when both exist;
+duplicate copies involving compression in different directories report incomplete
+coverage because their logical
+lengths cannot be ranked using compressed file size; duplicate names are not merged. The
+collector streams ordinary Zstandard frames in a single pass (including available
+checksums and declared sizes) and commits newly indexed events and the logical
+cursor together only after the stream finishes. Failure, interruption, or a
+detected change in the opened file's size or modification time rolls back that
+scan's new events; the old cursor is retained. A retry therefore re-decodes
+the uncommitted part. A long compressed import may keep a database transaction
+open until the complete artifact has been checked. Unchanged files use cached
+physical size and timestamp. No plain-text temporary rollout is written.
+The handle's metadata detects observable in-place changes; it is not an immutable
+snapshot guarantee for a non-cooperating writer or changes hidden by timestamp
+resolution. Decoding has a 128 MiB window limit; unsupported frames are partial.
 
 Re-scanning the same index is not a historical correction. To independently
 recalculate available history, keep the old database and scan into a separate

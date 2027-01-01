@@ -105,6 +105,7 @@ struct Cursor {
     size: u64,
     modified: u64,
     seal: u64,
+    compressed: bool,
     codex: CodexState,
     legacy_rewrite_blocked: bool,
     observed: bool,
@@ -408,11 +409,15 @@ impl Collector {
         source: Source,
         keep_running: &impl Fn() -> bool,
     ) -> Result<Option<Health>> {
+        if source == Source::Codex && compressed_rollout(&input.path) {
+            return self.scan_compressed_codex(input, keep_running);
+        }
         let mut cursor = self.cursor(&input.key)?;
         let legacy = source == Source::Codex && cursor.codex.prepare_cursor(cursor.offset > 0);
         let size = input.metadata.len();
         let modified = modified(&input.metadata);
-        if modified != 0 && cursor.size == size && cursor.modified == modified {
+        if !cursor.compressed && modified != 0 && cursor.size == size && cursor.modified == modified
+        {
             return Ok(Some(file_health(&cursor, source)));
         }
         let mut file = File::open(&input.path)?;
@@ -423,6 +428,16 @@ impl Collector {
         // that safely. Keep the old events and require a separate fresh index.
         let prefix_changed = cursor.offset > size
             || (cursor.offset > 0 && cursor.seal != seal(&mut file, cursor.offset)?);
+        // A materialized compressed rollout may have been rewritten. Do not
+        // replay it under changed event keys; retain the previously indexed prefix.
+        if source == Source::Codex && cursor.compressed && prefix_changed {
+            cursor.partial = true;
+            cursor.codex.partial = true;
+            let tx = self.db.transaction()?;
+            save(&tx, &input.key, &cursor)?;
+            tx.commit()?;
+            return Ok(Some(file_health(&cursor, source)));
+        }
         if source == Source::Codex && (cursor.legacy_rewrite_blocked || (legacy && prefix_changed))
         {
             cursor.legacy_rewrite_blocked = true;
@@ -437,6 +452,7 @@ impl Collector {
         }
         if source == Source::Codex
             && legacy
+            && !cursor.compressed
             && cursor.offset > 0
             && cursor.offset == size
             && cursor.size == size
@@ -455,7 +471,11 @@ impl Collector {
         // Retain stats across archival moves or rewrites. Verify the saved end
         // of the parsed prefix before resuming from it.
         if prefix_changed
-            || (!legacy && cursor.offset > 0 && cursor.size == size && cursor.modified != modified)
+            || (!legacy
+                && !cursor.compressed
+                && cursor.offset > 0
+                && cursor.size == size
+                && cursor.modified != modified)
         {
             cursor = Cursor::default();
             if source == Source::Codex {
@@ -465,6 +485,18 @@ impl Collector {
                 }
             }
         }
+        if cursor.compressed && cursor.offset == size {
+            // A completed compressed cursor now refers to identical logical
+            // bytes in a plain file. Persist the representation even with no append.
+            cursor.compressed = false;
+            cursor.size = size;
+            cursor.modified = modified;
+            let tx = self.db.transaction()?;
+            save(&tx, &input.key, &cursor)?;
+            tx.commit()?;
+            return Ok(Some(file_health(&cursor, source)));
+        }
+        cursor.compressed = false;
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         reader.seek(SeekFrom::Start(cursor.offset))?;
         let mut line = Vec::with_capacity(4096);
@@ -539,6 +571,125 @@ impl Collector {
             }
         }
         Ok(Some(file_health(&cursor, source)))
+    }
+
+    // A compressed rollout is a stream of logical JSONL bytes. Its physical
+    // length is used only as a scan fingerprint, never as a logical cursor.
+    fn scan_compressed_codex(
+        &mut self,
+        input: &Input,
+        keep_running: &impl Fn() -> bool,
+    ) -> Result<Option<Health>> {
+        let mut cursor = self.cursor(&input.key)?;
+        cursor.codex.prepare_cursor(cursor.offset > 0);
+        let file = File::open(&input.path)?;
+        let metadata = file.metadata()?;
+        let size = metadata.len();
+        let modified_at = modified(&metadata);
+        if cursor.legacy_rewrite_blocked {
+            return Ok(Some(file_health(&cursor, Source::Codex)));
+        }
+        if cursor.compressed
+            && modified_at != 0
+            && cursor.size == size
+            && cursor.modified == modified_at
+        {
+            return Ok(Some(file_health(&cursor, Source::Codex)));
+        }
+        // Parse and validate the same decoded stream inside one transaction.
+        // Frame checksums and declared lengths are checked at EOF; no newly
+        // indexed events or cursor progress may commit before then.
+        let checked_file = file.try_clone()?;
+        let decoder = ZstdFrames::new(BufReader::with_capacity(64 * 1024, file))?;
+        let mut reader = RollingReader::new(decoder);
+        // Seek by decoding bounded chunks. Compare the same last-128-byte
+        // logical prefix seal used by the plain reader.
+        while reader.offset < cursor.offset {
+            if !keep_running() {
+                return Ok(None);
+            }
+            let remaining = cursor.offset - reader.offset;
+            let available = reader.fill_buf()?.len();
+            if available == 0 {
+                break;
+            }
+            reader.consume(available.min(remaining.min(usize::MAX as u64) as usize));
+        }
+        if reader.offset != cursor.offset || (cursor.offset != 0 && reader.seal() != cursor.seal) {
+            cursor.partial = true;
+            cursor.codex.partial = true;
+            let tx = self.db.transaction()?;
+            save(&tx, &input.key, &cursor)?;
+            tx.commit()?;
+            return Ok(Some(file_health(&cursor, Source::Codex)));
+        }
+        let mut line = Vec::with_capacity(4096);
+        let mut incomplete_tail = false;
+        // A late checksum failure, detected same-handle mutation, or interruption
+        // rolls back all newly parsed chunks and leaves the old cursor intact.
+        let tx = self.db.transaction()?;
+        loop {
+            if !keep_running() {
+                return Ok(None);
+            }
+            let start = cursor.offset;
+            let mut at_end = false;
+            let mut paused = false;
+            while cursor.offset - start < CHUNK_BYTES {
+                match read_line(&mut reader, &mut line, Source::Codex, keep_running)? {
+                    Line::Done(bytes, oversized) => {
+                        cursor.offset += bytes;
+                        cursor.seal = reader.seal();
+                        if oversized {
+                            cursor.partial = true;
+                            cursor.codex.mark_uncertain_prefix();
+                        }
+                    }
+                    Line::End => {
+                        at_end = true;
+                        if reader.offset != cursor.offset {
+                            // The decoder ended with an unterminated logical line.
+                            // Do not commit those bytes as consumed.
+                            incomplete_tail = true;
+                        }
+                        break;
+                    }
+                    Line::Paused => {
+                        paused = true;
+                        break;
+                    }
+                }
+                if !line.is_empty() {
+                    for event in cursor.codex.consume(&line, &input.id) {
+                        insert(&tx, Source::Codex, event)?;
+                    }
+                }
+            }
+            cursor.compressed = true;
+            cursor.size = if at_end && !paused && reader.offset == cursor.offset && keep_running() {
+                size
+            } else {
+                0
+            };
+            cursor.modified = modified_at;
+            if paused || !keep_running() {
+                return Ok(None);
+            }
+            if at_end {
+                break;
+            }
+        }
+        // The clone still refers to the exact file opened for parsing,
+        // even when its directory entry has been atomically replaced.
+        let parsed = checked_file.metadata()?;
+        if parsed.len() != size || modified(&parsed) != modified_at {
+            return Err("compressed rollout changed during parsing".into());
+        }
+        save(&tx, &input.key, &cursor)?;
+        tx.commit()?;
+        let mut health = file_health(&cursor, Source::Codex);
+        health.partial |= incomplete_tail;
+        Ok(Some(health))
     }
 
     fn scan_gemini_snapshot(
@@ -768,15 +919,171 @@ fn insert_step(tx: &Transaction<'_>, id: &str, step: Step) -> Result<()> {
     )
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn needs_scan(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            (name.starts_with("rollout-")
+                && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")))
+                || name == "transcript_full.jsonl"
+                || name == "transcript.jsonl"
+                || name.ends_with(".db")
+                || name.ends_with(".db-wal")
+                || name.ends_with(".pb")
+                || name.ends_with(".jsonl")
+                || (name.starts_with("session-") && name.ends_with(".json"))
+        })
+}
+
+fn compressed_rollout(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl.zst"))
+}
+
+// The decoder is pure Rust (no new C compiler prerequisite on Windows).
+// Support consecutive ordinary frames; each frame must finish and, when a
+// checksum/content size is present, match it before the next frame begins.
+type ZstdFrame<R> = ruzstd::decoding::StreamingDecoder<
+    io::Chain<io::Cursor<[u8; 5]>, R>,
+    ruzstd::decoding::FrameDecoder,
+>;
+
+struct ZstdFrames<R: BufRead> {
+    frame: Option<ZstdFrame<R>>,
+    expected_size: Option<u64>,
+    frame_bytes: u64,
+}
+impl<R: BufRead> ZstdFrames<R> {
+    fn start_frame(mut reader: R) -> io::Result<(ZstdFrame<R>, Option<u64>)> {
+        // ruzstd returns 0 both for an absent content size and a declared
+        // zero. The fifth byte is the ordinary frame descriptor: the size
+        // field is present if either size flag (bits 7-6) or the single
+        // segment flag (bit 5) is set. Replay the prefix to the decoder so
+        // it still validates and parses the entire header.
+        let mut prefix = [0; 5];
+        reader.read_exact(&mut prefix)?;
+        let has_size = prefix[4] & 0xe0 != 0;
+        let frame = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+            io::Cursor::new(prefix).chain(reader),
+            128 * 1024 * 1024,
+        )
+        .map_err(io::Error::other)?;
+        let expected_size = has_size.then(|| frame.decoder.content_size());
+        Ok((frame, expected_size))
+    }
+
+    fn new(reader: R) -> io::Result<Self> {
+        let (frame, expected_size) = Self::start_frame(reader)?;
+        Ok(Self {
+            frame: Some(frame),
+            expected_size,
+            frame_bytes: 0,
+        })
+    }
+}
+impl<R: BufRead> Read for ZstdFrames<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let Some(frame) = &mut self.frame else {
+                return Ok(0);
+            };
+            let n = frame.read(buf)?;
+            if n > 0 {
+                self.frame_bytes += n as u64;
+                return Ok(n);
+            }
+            if !frame.decoder.is_finished()
+                || self
+                    .expected_size
+                    .is_some_and(|size| size != self.frame_bytes)
+                || frame
+                    .decoder
+                    .get_checksum_from_data()
+                    .is_some_and(|checksum| {
+                        frame.decoder.get_calculated_checksum() != Some(checksum)
+                    })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete compressed rollout frame",
+                ));
+            }
+            let (_, mut reader) = self.frame.take().unwrap().into_inner().into_inner();
+            if reader.fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+            let (next, expected_size) = Self::start_frame(reader)?;
+            self.frame = Some(next);
+            self.expected_size = expected_size;
+            self.frame_bytes = 0;
+        }
+    }
+}
+
+// Track only the last 128 bytes actually consumed from BufRead, not bytes
+// prefetched by the decoder. An incomplete line never updates the saved seal.
+struct RollingReader<R: Read> {
+    reader: BufReader<R>,
+    tail: [u8; 128],
+    tail_len: usize,
+    offset: u64,
+}
+impl<R: Read> RollingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            reader: BufReader::with_capacity(64 * 1024, inner),
+            tail: [0; 128],
+            tail_len: 0,
+            offset: 0,
+        }
+    }
+    fn seal(&self) -> u64 {
+        seal_bytes(&self.tail[..self.tail_len])
+    }
+}
+impl<R: Read> Read for RollingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let available = self.fill_buf()?;
+        let len = available.len().min(buf.len());
+        buf[..len].copy_from_slice(&available[..len]);
+        self.consume(len);
+        Ok(len)
+    }
+}
+impl<R: Read> BufRead for RollingReader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.reader.fill_buf()
+    }
+    fn consume(&mut self, amount: usize) {
+        let bytes = &self.reader.buffer()[..amount];
+        let keep = self.tail.len().min(bytes.len());
+        let old_keep = self.tail_len.min(self.tail.len() - keep);
+        self.tail
+            .copy_within(self.tail_len - old_keep..self.tail_len, 0);
+        self.tail[old_keep..old_keep + keep].copy_from_slice(&bytes[bytes.len() - keep..]);
+        self.tail_len = old_keep + keep;
+        self.offset += amount as u64;
+        self.reader.consume(amount);
+    }
+}
+fn seal_bytes(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
 fn seal(file: &mut File, offset: u64) -> io::Result<u64> {
     let begin = offset.saturating_sub(128);
     let mut buffer = [0; 128];
     file.seek(SeekFrom::Start(begin))?;
     let sample = &mut buffer[..(offset - begin) as usize];
     file.read_exact(sample)?;
-    Ok(sample.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-    }))
+    Ok(seal_bytes(sample))
 }
 
 enum Line {
@@ -980,17 +1287,41 @@ fn find_codex(homes: &[PathBuf], health: &mut Health) -> Vec<Input> {
                         continue;
                     }
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    if !meta.is_file() || !name.starts_with("rollout-") || !name.ends_with(".jsonl")
+                    let compressed = name.ends_with(".jsonl.zst");
+                    if !meta.is_file()
+                        || !name.starts_with("rollout-")
+                        || !(name.ends_with(".jsonl") || compressed)
                     {
                         continue;
                     }
-                    let key = format!("C:{name}");
+                    let logical_name = name.strip_suffix(".zst").unwrap_or(&name);
+                    let key = format!("C:{logical_name}");
+                    if let Some((old, _)) = inputs.get(&key) {
+                        if (compressed_rollout(&old.path) || compressed)
+                            && old.path.parent() != path.parent()
+                        {
+                            // Sibling copies are an official Codex representation
+                            // of the same rollout. Across directories, we cannot
+                            // establish which logical prefix is longer using
+                            // compressed physical size alone.
+                            health.partial = true;
+                        }
+                    }
                     let replace = inputs.get(&key).is_none_or(|(old, old_active)| {
-                        (meta.len(), active, modified(&meta))
-                            > (old.metadata.len(), *old_active, modified(&old.metadata))
+                        let old_compressed = compressed_rollout(&old.path);
+                        if old_compressed != compressed {
+                            // Any already supported plain copy beats its compressed alias.
+                            !compressed
+                        } else if compressed {
+                            // Compressed sizes cannot establish logical prefix length.
+                            (active, modified(&meta)) > (*old_active, modified(&old.metadata))
+                        } else {
+                            (meta.len(), active, modified(&meta))
+                                > (old.metadata.len(), *old_active, modified(&old.metadata))
+                        }
                     });
                     if replace {
-                        let id = name.strip_suffix(".jsonl").unwrap();
+                        let id = logical_name.strip_suffix(".jsonl").unwrap();
                         let id = id
                             .get(id.len().saturating_sub(36)..)
                             .unwrap_or(id)
@@ -1116,6 +1447,35 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn watcher_recognizes_compressed_codex_without_widening_other_filters() {
+        for path in [
+            "sessions/rollout-example.jsonl",
+            "sessions/rollout-example.jsonl.zst",
+            "archived_sessions/rollout-example.jsonl.zst",
+            "project/transcript_full.jsonl",
+            "project/transcript.jsonl",
+            "project/claude-session.jsonl",
+            "conversations/example.db",
+            "conversations/example.db-wal",
+            "conversations/example.pb",
+            "chats/session-example.json",
+        ] {
+            assert!(needs_scan(Path::new(path)), "missed {path}");
+        }
+        for path in [
+            "project/other.jsonl.zst",
+            "project/rollout-example.zst",
+            "sessions/rollout-example.jsonl.zst.tmp",
+            "sessions/rollout-example.jsonl.zst.part",
+            "sessions/rollout-example.jsonl.zst.bak",
+            "chats/settings.json",
+            "README.md",
+        ] {
+            assert!(!needs_scan(Path::new(path)), "unexpected trigger {path}");
+        }
+    }
+
+    #[test]
     fn deduplicates_claude_stream_snapshots_and_separates_gemini_models() -> Result<()> {
         let temp =
             std::env::temp_dir().join(format!("token-monitor-adapters-{}", std::process::id()));
@@ -1203,6 +1563,243 @@ mod tests {
             .unwrap()
             .write_all(content.as_bytes())
             .unwrap();
+    }
+
+    const COMPRESSED_NAME: &str =
+        "rollout-2026-10-01T00-00-00-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl";
+    const PLAIN: &[u8] = include_bytes!("../tests/fixtures/codex_compressed/plain.jsonl");
+    const PACKED: &[u8] = include_bytes!("../tests/fixtures/codex_compressed/plain.zst");
+    const EXTENDED: &[u8] = include_bytes!("../tests/fixtures/codex_compressed/extended.jsonl");
+
+    fn compressed_setup() -> Result<(Sandbox, Sources, PathBuf, PathBuf)> {
+        let root = Sandbox::create();
+        let home = root.0.join("codex");
+        let live = home.join("sessions");
+        let archive = home.join("archived_sessions");
+        fs::create_dir_all(&live)?;
+        fs::create_dir_all(&archive)?;
+        let plain = live.join(COMPRESSED_NAME);
+        let packed = sidecar(&plain, ".zst");
+        Ok((
+            root,
+            Sources {
+                codex: vec![home],
+                ..Sources::default()
+            },
+            plain,
+            packed,
+        ))
+    }
+
+    #[test]
+    fn compressed_declared_zero_size_is_not_an_unknown_size() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        // Preserve the original blocks and checksum while changing only the
+        // frame descriptor and its declared content size. The one KiB
+        // window is large enough for this 459-byte fixture.
+        assert_eq!(&PACKED[..7], &[0x28, 0xb5, 0x2f, 0xfd, 0x64, 0xcb, 0]);
+        let mut zero = PACKED[..4].to_vec();
+        zero.extend_from_slice(&[0x84, 0, 0, 0, 0, 0]);
+        zero.extend_from_slice(&PACKED[7..]);
+        let mut unknown = PACKED[..4].to_vec();
+        unknown.extend_from_slice(&[0x04, 0]);
+        unknown.extend_from_slice(&PACKED[7..]);
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        fs::write(&packed, &zero)?;
+        let corrupt = core.refresh(|| true)?;
+        assert_eq!(corrupt.codex.events, 0);
+        assert!(core.health[Source::Codex as usize].partial);
+        fs::write(&packed, &unknown)?;
+        let valid = core.refresh(|| true)?;
+        assert_eq!(valid.codex.lifetime, Some(160));
+        assert_eq!(valid.codex.coverage, Coverage::Available);
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_zero_length_frame_and_per_frame_size_validation() -> Result<()> {
+        // The ordinary empty frame has a known zero size and an empty final
+        // raw block. A subsequent ordinary frame must still be decoded.
+        let empty = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0, 1, 0, 0];
+        let mut concat = PACKED[..4].to_vec();
+        concat.extend_from_slice(&[0x04, 0]);
+        concat.extend_from_slice(&PACKED[7..]);
+        concat.extend_from_slice(&empty);
+        let mut valid = concat.clone();
+        valid.extend_from_slice(PACKED);
+        let mut output = Vec::new();
+        ZstdFrames::new(BufReader::with_capacity(1, io::Cursor::new(valid.clone())))?
+            .read_to_end(&mut output)?;
+        assert_eq!(output, [PLAIN, PLAIN].concat());
+
+        // The size-presence flag must be recalculated across frame boundaries.
+        concat.extend_from_slice(&PACKED[..4]);
+        concat.extend_from_slice(&[0x84, 0, 0, 0, 0, 0]);
+        concat.extend_from_slice(&PACKED[7..]);
+        let mut output = Vec::new();
+        assert!(
+            ZstdFrames::new(BufReader::with_capacity(1, io::Cursor::new(concat)))?
+                .read_to_end(&mut output)
+                .is_err()
+        );
+
+        // A partial subsequent magic/descriptor is not successful EOF.
+        for len in 1..5 {
+            let mut truncated = valid.clone();
+            truncated.extend_from_slice(&PACKED[..len]);
+            assert!(
+                ZstdFrames::new(BufReader::with_capacity(1, io::Cursor::new(truncated)))?
+                    .read_to_end(&mut Vec::new())
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_cold_warm_archive_materialize() -> Result<()> {
+        let (root, sources, plain, packed) = compressed_setup()?;
+        fs::write(&plain, PLAIN)?;
+        let mut core = Collector::open(&root.0.join("index"), sources.clone())?;
+        let baseline = core.refresh(|| true)?;
+        assert_eq!(baseline.codex.lifetime, Some(160));
+        fs::write(&packed, PACKED)?;
+        assert_eq!(core.refresh(|| true)?, baseline);
+        let archived = sources.codex[0]
+            .join("archived_sessions")
+            .join(packed.file_name().unwrap());
+        fs::rename(&packed, &archived)?;
+        fs::remove_file(&plain)?;
+        drop(core);
+        let mut core = Collector::open(&root.0.join("index"), sources.clone())?;
+        assert_eq!(core.refresh(|| true)?, baseline);
+        let mut cold = Collector::open(&root.0.join("cold"), sources.clone())?;
+        assert_eq!(cold.refresh(|| true)?, baseline);
+        fs::write(&plain, EXTENDED)?;
+        let updated = core.refresh(|| true)?;
+        assert_eq!(updated.codex.lifetime, Some(200));
+        assert_eq!(updated.codex.events, baseline.codex.events + 1);
+        assert_eq!(updated.codex.coverage, Coverage::Partial);
+        assert_eq!(core.refresh(|| true)?, updated);
+        fs::remove_file(archived)?;
+        assert_eq!(core.refresh(|| true)?.codex.coverage, Coverage::Available);
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_multiframe_and_prefix_conflict() -> Result<()> {
+        let (root, sources, plain, packed) = compressed_setup()?;
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/concat.zst"),
+        )?;
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let baseline = core.refresh(|| true)?;
+        assert_eq!(baseline.codex.lifetime, Some(200));
+        assert_eq!(baseline.codex.coverage, Coverage::Available);
+        fs::write(&plain, PLAIN)?;
+        let conflict = core.refresh(|| true)?;
+        assert_eq!(conflict.codex.lifetime, Some(200));
+        assert_eq!(conflict.codex.coverage, Coverage::Partial);
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_compressed_copies_report_uncertain_coverage() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(&packed, PACKED)?;
+        let archived = sources.codex[0]
+            .join("archived_sessions")
+            .join(packed.file_name().unwrap());
+        fs::write(
+            &archived,
+            include_bytes!("../tests/fixtures/codex_compressed/extended.zst"),
+        )?;
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let result = core.refresh(|| true)?;
+        assert_eq!(result.codex.lifetime, Some(160));
+        assert_eq!(result.codex.coverage, Coverage::Partial);
+        fs::remove_file(packed)?;
+        let result = core.refresh(|| true)?;
+        assert_eq!(result.codex.lifetime, Some(200));
+        assert_eq!(result.codex.coverage, Coverage::Available);
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_incomplete_tail_can_repair() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/no_newline.zst"),
+        )?;
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let incomplete = core.refresh(|| true)?;
+        assert_eq!(incomplete.codex.lifetime, Some(160));
+        assert_eq!(incomplete.codex.coverage, Coverage::Partial);
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/extended.zst"),
+        )?;
+        let complete = core.refresh(|| true)?;
+        assert_eq!(complete.codex.lifetime, Some(200));
+        assert_eq!(complete.codex.coverage, Coverage::Available);
+        Ok(())
+    }
+
+    #[test]
+    fn bad_large_frame_never_commits_new_events_and_recovers() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/large_checksum_mismatch.zst"),
+        )?;
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let corrupt = core.refresh(|| true)?;
+        assert_eq!(corrupt.codex.coverage, Coverage::Unavailable);
+        assert!(core.health[Source::Codex as usize].partial);
+        assert_eq!(corrupt.codex.events, 0);
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/large.zst"),
+        )?;
+        let good = core.refresh(|| true)?;
+        assert_eq!(good.codex.lifetime, Some(200));
+        assert_eq!(good.codex.coverage, Coverage::Available);
+        assert_eq!(core.refresh(|| true)?, good);
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_pause_resume_and_truncated_retry() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/truncated.zst"),
+        )?;
+        let mut core = Collector::open(&root.0.join("index"), sources.clone())?;
+        let truncated = core.refresh(|| true)?;
+        assert_eq!(truncated.codex.coverage, Coverage::Unavailable);
+        assert!(core.health[Source::Codex as usize].partial);
+        assert_eq!(truncated.codex.events, 0);
+        fs::write(
+            &packed,
+            include_bytes!("../tests/fixtures/codex_compressed/large.zst"),
+        )?;
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            core.refresh(|| {
+                calls.set(calls.get() + 1);
+                calls.get() < 150
+            })?
+            .interrupted
+        );
+        drop(core);
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let repaired = core.refresh(|| true)?;
+        assert_eq!(repaired.codex.lifetime, Some(200));
+        assert_eq!(repaired, core.refresh(|| true)?);
+        Ok(())
     }
 
     #[test]
@@ -1659,5 +2256,252 @@ mod tests {
         assert_eq!(snapshot.lifetime, Some(125));
         assert_eq!(snapshot.coverage, Coverage::Partial);
         Ok(())
+    }
+
+    const TOCTOU_CORRECT: &[u8] = include_bytes!("../tests/fixtures/toctou_compact/correct.zst");
+    const TOCTOU_CHANGED: &[u8] = include_bytes!("../tests/fixtures/toctou_compact/changed.zst");
+    const TOCTOU_BAD_TAIL: &[u8] = include_bytes!("../tests/fixtures/toctou_compact/bad-tail.zst");
+    const TOCTOU_SMALL_CORRECT: &[u8] =
+        include_bytes!("../tests/fixtures/toctou_compact/small-correct.zst");
+    const TOCTOU_SMALL_BAD: &[u8] =
+        include_bytes!("../tests/fixtures/toctou_compact/small-bad.zst");
+
+    fn toctou_archive(tails: &[&[u8]]) -> Vec<u8> {
+        // An ordinary single-segment Zstandard frame with a 4-byte content
+        // size and one last raw block (RFC 8878, sections 3.1.1 and 3.1.1.2).
+        // Larger than the decoder's initial 64 KiB input buffer, so the next
+        // frame is read only after the controlled mutation.
+        let mut logical = br#"{"timestamp":"2026-10-01T00:00:00Z","type":"session_meta","payload":{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","timestamp":"2026-10-01T00:00:00Z"}}"#.to_vec();
+        logical.push(b'\n');
+        for _ in 0..80 {
+            logical.extend_from_slice(b"{\"type\":\"irrelevant\",\"value\":\"");
+            logical.extend(std::iter::repeat_n(b'a', 1024));
+            logical.extend_from_slice(b"\"}\n");
+        }
+        let len = logical.len() as u32;
+        assert!((64 * 1024..128 * 1024).contains(&len));
+        let mut bytes = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(&((len << 3) | 1).to_le_bytes()[..3]);
+        bytes.extend_from_slice(&logical);
+        for tail in tails {
+            bytes.extend_from_slice(tail);
+        }
+        bytes
+    }
+
+    // The callback fires at refresh entry, before the sole input, then
+    // after its decoder has opened and prefetched bytes, before parsing.
+    // No production hook or timing assumption is needed.
+    fn mutate_during_parse(core: &mut Collector, mutate: impl Fn()) -> Result<Snapshot> {
+        let trigger = 3usize;
+        let ticks = std::cell::Cell::new(0usize);
+        let fired = std::cell::Cell::new(false);
+        let result = core.refresh(|| {
+            ticks.set(ticks.get() + 1);
+            if ticks.get() == trigger {
+                mutate();
+                fired.set(true);
+            }
+            true
+        })?;
+        assert!(fired.get());
+        Ok(result)
+    }
+
+    fn assert_cold_compressed_retry(
+        initial: &[&[u8]],
+        mutate: impl Fn(&Path),
+        repaired: &[&[u8]],
+        expected: (i64, i64),
+    ) -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(&packed, toctou_archive(initial))?;
+        // Force an older stamp so same-length rewrites are observable even
+        // on filesystems with coarse write-time resolution.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&packed)?
+            .set_modified(SystemTime::now() - Duration::from_secs(10))?;
+        let mut core = Collector::open(&root.0.join("index"), sources.clone())?;
+        let rejected = mutate_during_parse(&mut core, || mutate(&packed))?;
+        assert_eq!(rejected.codex.events, 0);
+        assert!(core.health[Source::Codex as usize].partial);
+        let cursors: i64 = core
+            .db
+            .query_row("SELECT count(*) FROM cursors", [], |r| r.get(0))?;
+        assert_eq!(cursors, 0);
+        fs::write(&packed, toctou_archive(repaired))?;
+        let recovered = core.refresh(|| true)?;
+        assert_eq!(
+            (recovered.codex.lifetime, recovered.codex.events),
+            (Some(expected.0), expected.1)
+        );
+        assert_eq!(recovered.codex.coverage, Coverage::Available);
+        assert_eq!(core.refresh(|| true)?, recovered);
+        let mut cold = Collector::open(&root.0.join("oracle"), sources)?;
+        assert_eq!(cold.refresh(|| true)?, recovered);
+        Ok(())
+    }
+
+    fn append_compressed_frame(path: &Path, tail: &[u8]) {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(tail)
+            .unwrap();
+    }
+
+    #[test]
+    fn toctou_in_place_bad_large_frame_rolls_back() -> Result<()> {
+        assert_cold_compressed_retry(
+            &[TOCTOU_CORRECT],
+            |path| fs::write(path, toctou_archive(&[TOCTOU_BAD_TAIL])).unwrap(),
+            &[TOCTOU_CORRECT],
+            (111, 1),
+        )
+    }
+
+    #[test]
+    fn toctou_append_bad_large_frame_rolls_back() -> Result<()> {
+        assert_cold_compressed_retry(
+            &[],
+            |path| append_compressed_frame(path, TOCTOU_BAD_TAIL),
+            &[TOCTOU_CORRECT],
+            (111, 1),
+        )
+    }
+
+    #[test]
+    fn toctou_in_place_valid_large_rewrite_retries() -> Result<()> {
+        assert_cold_compressed_retry(
+            &[TOCTOU_CORRECT],
+            |path| fs::write(path, toctou_archive(&[TOCTOU_CHANGED])).unwrap(),
+            &[TOCTOU_CORRECT],
+            (111, 1),
+        )
+    }
+
+    #[test]
+    fn toctou_small_failed_frame_rolls_back_current_transaction() -> Result<()> {
+        assert_cold_compressed_retry(
+            &[TOCTOU_SMALL_CORRECT],
+            |path| fs::write(path, toctou_archive(&[TOCTOU_SMALL_BAD])).unwrap(),
+            &[TOCTOU_SMALL_CORRECT],
+            (111, 1),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toctou_atomic_replace_keeps_open_file_snapshot() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(&packed, toctou_archive(&[TOCTOU_CORRECT]))?;
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let replace = packed.with_extension("tmp");
+        fs::write(
+            &replace,
+            toctou_archive(&[TOCTOU_CORRECT, TOCTOU_VALID_TAIL]),
+        )?;
+        let older = mutate_during_parse(&mut core, || fs::rename(&replace, &packed).unwrap())?;
+        assert_eq!(older.codex.lifetime, Some(111));
+        assert_eq!(older.codex.coverage, Coverage::Available);
+        let newer = core.refresh(|| true)?;
+        assert_eq!(newer.codex.lifetime, Some(333));
+        assert_eq!(newer.codex.events, 2);
+        assert_eq!(newer.codex.coverage, Coverage::Available);
+        Ok(())
+    }
+
+    const TOCTOU_WARM_SEED: &[u8] =
+        include_bytes!("../tests/fixtures/toctou_compact/warm-seed.zst");
+    const TOCTOU_VALID_TAIL: &[u8] =
+        include_bytes!("../tests/fixtures/toctou_compact/append-good-tail.zst");
+    const TOCTOU_SAME_SIZE_CHANGED: &[u8] =
+        include_bytes!("../tests/fixtures/toctou_compact/same-size-changed.zst");
+
+    fn saved_cursor_state(core: &Collector) -> Result<String> {
+        Ok(core
+            .db
+            .query_row("SELECT state FROM cursors", [], |row| row.get(0))?)
+    }
+
+    #[test]
+    fn toctou_warm_cancellation_rolls_back_new_events_and_cursor() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(&packed, toctou_archive(&[TOCTOU_WARM_SEED]))?;
+        let mut core = Collector::open(&root.0.join("index"), sources.clone())?;
+        let seed = core.refresh(|| true)?;
+        assert_eq!(seed.codex.lifetime, Some(17));
+        let old_cursor = saved_cursor_state(&core)?;
+        fs::write(&packed, toctou_archive(&[TOCTOU_WARM_SEED, TOCTOU_CORRECT]))?;
+        let trigger = 3usize;
+        let calls = std::cell::Cell::new(0usize);
+        let interrupted = core.refresh(|| {
+            calls.set(calls.get() + 1);
+            calls.get() < trigger + 145
+        })?;
+        assert!(interrupted.interrupted);
+        assert_eq!(interrupted.codex.lifetime, Some(17));
+        assert_eq!(saved_cursor_state(&core)?, old_cursor);
+        drop(core);
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let repaired = core.refresh(|| true)?;
+        assert_eq!(repaired.codex.lifetime, Some(128));
+        assert_eq!(repaired.codex.events, 2);
+        assert_eq!(repaired.codex.coverage, Coverage::Available);
+        assert_eq!(repaired, core.refresh(|| true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn toctou_warm_bad_frame_keeps_previous_events_and_cursor() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        fs::write(&packed, toctou_archive(&[TOCTOU_WARM_SEED]))?;
+        let mut core = Collector::open(&root.0.join("index"), sources.clone())?;
+        let seed = core.refresh(|| true)?;
+        assert_eq!(seed.codex.lifetime, Some(17));
+        let old_cursor = saved_cursor_state(&core)?;
+        fs::write(&packed, toctou_archive(&[TOCTOU_WARM_SEED, TOCTOU_CORRECT]))?;
+        let bad = mutate_during_parse(&mut core, || {
+            fs::write(
+                &packed,
+                toctou_archive(&[TOCTOU_WARM_SEED, TOCTOU_BAD_TAIL]),
+            )
+            .unwrap()
+        })?;
+        assert_eq!(bad.codex.lifetime, Some(17));
+        assert_eq!(bad.codex.coverage, Coverage::Partial);
+        assert_eq!(saved_cursor_state(&core)?, old_cursor);
+        fs::write(&packed, toctou_archive(&[TOCTOU_WARM_SEED, TOCTOU_CORRECT]))?;
+        drop(core);
+        let mut core = Collector::open(&root.0.join("index"), sources)?;
+        let repaired = core.refresh(|| true)?;
+        assert_eq!(repaired.codex.lifetime, Some(128));
+        assert_eq!(repaired.codex.events, 2);
+        assert_eq!(repaired.codex.coverage, Coverage::Available);
+        Ok(())
+    }
+
+    #[test]
+    fn toctou_append_valid_frame_retries_whole_file() -> Result<()> {
+        assert_cold_compressed_retry(
+            &[TOCTOU_CORRECT],
+            |path| append_compressed_frame(path, TOCTOU_VALID_TAIL),
+            &[TOCTOU_CORRECT, TOCTOU_VALID_TAIL],
+            (333, 2),
+        )
+    }
+
+    #[test]
+    fn toctou_same_size_valid_rewrite_rejected_by_modified_stamp() -> Result<()> {
+        assert_eq!(TOCTOU_SAME_SIZE_CHANGED.len(), TOCTOU_CORRECT.len());
+        assert_cold_compressed_retry(
+            &[TOCTOU_CORRECT],
+            |path| fs::write(path, toctou_archive(&[TOCTOU_SAME_SIZE_CHANGED])).unwrap(),
+            &[TOCTOU_CORRECT],
+            (111, 1),
+        )
     }
 }
