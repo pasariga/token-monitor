@@ -103,7 +103,7 @@ try {
             $index = Join-Path $smoke 'index'
             $process = Start-Process -FilePath $exe -ArgumentList @('--scan-once', ('"' + $result + '"'), ('"' + $index + '"')) -Wait -PassThru
             if ($process.ExitCode -ne 0) { throw "Packaged executable exited with $($process.ExitCode)" }
-            $snapshot = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json
+            $snapshot = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json -AsHashtable
             if ($snapshot.interrupted -or $snapshot.codex.lifetime -ne 160 -or $snapshot.codex.coverage -ne 'Available') {
                 throw 'Packaged executable compressed-rollout smoke failed.'
             }
