@@ -107,6 +107,8 @@ struct Rollout {
 pub struct CodexState {
     accounting_version: u8,
     legacy_history: bool,
+    session_meta_seen: bool,
+    session_owner_uncertain: bool,
     session: String,
     model: Option<String>,
     forked: bool,
@@ -128,12 +130,22 @@ pub struct Event {
 }
 
 impl CodexState {
-    // Cursors produced before the explicit-zero fix may have discarded a
-    // counter epoch. Keep their indexed events, but report uncertain coverage.
+    pub fn mark_uncertain_prefix(&mut self) {
+        self.partial = true;
+        // A skipped or damaged prefix may have held the owning metadata.
+        self.session_meta_seen = true;
+    }
+
+    // Old cursors may have missed an epoch or retained copied parent metadata.
+    // Keep indexed events, but do not claim their ownership was recovered.
     pub fn prepare_cursor(&mut self, resumed: bool) -> bool {
-        self.legacy_history |= resumed && self.accounting_version != 1;
+        if resumed && self.accounting_version != 2 {
+            self.session_meta_seen = true;
+            self.session_owner_uncertain = true;
+            self.legacy_history = true;
+        }
         self.partial |= self.legacy_history;
-        self.accounting_version = 1;
+        self.accounting_version = 2;
         self.legacy_history
     }
 
@@ -162,15 +174,26 @@ impl CodexState {
         let row: Rollout = match serde_json::from_slice(line) {
             Ok(row) => row,
             Err(_) => {
-                self.partial = true;
+                self.mark_uncertain_prefix();
                 return events;
             }
         };
         let payload = row.payload;
         let stamp = unix(&row.timestamp);
         if row.kind == "session_meta" {
+            // A fork can copy a parent's metadata after its own first record.
+            // Only the first parsed metadata identifies this rollout.
+            if self.session_meta_seen {
+                return events;
+            }
+            self.session_meta_seen = true;
             self.model = None;
-            self.session = payload.id.or(payload.session_id).unwrap_or_default();
+            self.session = payload
+                .id
+                .filter(|id| !id.is_empty())
+                .or(payload.session_id.filter(|id| !id.is_empty()))
+                .unwrap_or_default();
+            self.partial |= self.session.is_empty();
             self.forked = payload.forked_from_id.is_some_and(|id| !id.is_empty());
             self.floor = payload.timestamp.as_deref().and_then(unix).or(stamp);
             return events;
@@ -199,6 +222,17 @@ impl CodexState {
             &self.session
         };
         if row.kind == "token_usage_record" {
+            // Without an owning metadata record, an explicit thread ID may
+            // belong to copied history. Do not attribute it to this rollout.
+            if (self.session.is_empty() || self.session_owner_uncertain)
+                && payload.thread_id.is_some()
+            {
+                self.partial = true;
+                if self.session.is_empty() {
+                    self.session_meta_seen = true;
+                }
+                return events;
+            }
             if inherited
                 || payload
                     .thread_id
@@ -710,6 +744,139 @@ mod tests {
         assert!(state.prepare_cursor(true)); // Sticky for another restart.
         assert_eq!(feed(&mut state, count(RESET, use_count(0, 0), None)), 0);
         assert_eq!(feed(&mut state, count(NEW, use_count(1200, 0), None)), 100);
+        assert!(state.partial);
+    }
+}
+
+#[cfg(test)]
+mod canonical_meta_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const BEFORE: &str = "2025-12-31T23:59:59Z";
+    const START: &str = "2026-01-01T00:00:00Z";
+    const AFTER: &str = "2026-01-01T00:00:02Z";
+
+    fn feed(state: &mut CodexState, row: Value) -> Vec<Event> {
+        state.consume(row.to_string().as_bytes(), "fallback")
+    }
+    fn meta(stamp: &str, payload: Value) -> Value {
+        json!({"type":"session_meta","timestamp":stamp,"payload":payload})
+    }
+    fn response(stamp: &str, owner: &str, id: &str) -> Value {
+        json!({"type":"token_usage_record","timestamp":stamp,"payload":{
+            "thread_id":owner,"response_id":id,"usage":{"total_tokens":9}}})
+    }
+
+    #[test]
+    fn first_meta_survives_copied_parent_and_restart() {
+        for field in ["id", "session_id"] {
+            let mut state = CodexState::default();
+            assert!(!state.prepare_cursor(false));
+            let mut child = json!({"forked_from_id":"P","timestamp":START});
+            child[field] = json!("C");
+            assert!(feed(&mut state, meta(START, child)).is_empty());
+            let mut state: CodexState =
+                serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+            assert!(!state.prepare_cursor(true));
+            assert!(
+                feed(
+                    &mut state,
+                    meta(AFTER, json!({"id":"P","timestamp":BEFORE}))
+                )
+                .is_empty()
+            );
+            assert!(feed(&mut state, response(AFTER, "P", "parent")).is_empty());
+            assert!(feed(&mut state, response(BEFORE, "C", "inherited")).is_empty());
+            feed(
+                &mut state,
+                json!({"type":"turn_context","timestamp":AFTER,"payload":{"model":"child-model"}}),
+            );
+            assert!(
+                feed(
+                    &mut state,
+                    meta(AFTER, json!({"session_id":"C","timestamp":AFTER}))
+                )
+                .is_empty()
+            );
+            let events = feed(&mut state, response(AFTER, "C", "child"));
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].key, "response:child");
+            assert_eq!(events[0].tokens, 9);
+            assert_eq!(events[0].model.as_deref(), Some("child-model"));
+            assert_eq!(state.session, "C");
+            assert!(state.forked);
+            assert_eq!(state.floor, unix(START));
+            assert!(!state.partial);
+        }
+    }
+
+    #[test]
+    fn malformed_first_meta_cannot_bind_a_later_parent() {
+        let mut state = CodexState::default();
+        state.prepare_cursor(false);
+        feed(&mut state, meta(START, json!({"id":""})));
+        feed(&mut state, meta(AFTER, json!({"id":"P"})));
+        assert!(state.session_meta_seen);
+        assert!(state.session.is_empty());
+        assert!(state.partial);
+    }
+
+    #[test]
+    fn old_cursor_cannot_claim_recovered_identity() {
+        for version in [0, 1] {
+            let mut state: CodexState = serde_json::from_value(json!({
+                "accounting_version":version,"session":"P","observed":true,"cumulative":100
+            }))
+            .unwrap();
+            assert!(state.prepare_cursor(true));
+            assert!(state.partial);
+            assert!(state.session_meta_seen);
+            assert!(state.session_owner_uncertain);
+            assert!(feed(&mut state, response(AFTER, "P", "parent")).is_empty());
+            assert!(feed(&mut state, response(AFTER, "C", "child")).is_empty());
+            feed(
+                &mut state,
+                meta(AFTER, json!({"id":"C","forked_from_id":"P"})),
+            );
+            assert_eq!(state.session, "P");
+            assert_eq!(state.cumulative, Some(100));
+            let mut state: CodexState =
+                serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+            assert!(state.prepare_cursor(true));
+            assert!(state.partial);
+        }
+    }
+    #[test]
+    fn damaged_prefix_cannot_bind_copied_parent() {
+        let mut state = CodexState::default();
+        state.prepare_cursor(false);
+        assert!(
+            state
+                .consume(
+                    meta(START, json!({"id":123})).to_string().as_bytes(),
+                    "fallback"
+                )
+                .is_empty()
+        );
+        feed(&mut state, meta(AFTER, json!({"id":"P"})));
+        assert!(feed(&mut state, response(AFTER, "P", "parent")).is_empty());
+        assert!(state.session.is_empty());
+        assert!(state.partial);
+    }
+
+    #[test]
+    fn explicit_owner_without_metadata_is_not_attributed() {
+        let mut state = CodexState::default();
+        state.prepare_cursor(false);
+        assert!(feed(&mut state, response(AFTER, "P", "unknown")).is_empty());
+        assert!(state.partial);
+        feed(
+            &mut state,
+            meta(START, json!({"id":"C","forked_from_id":"P"})),
+        );
+        assert!(feed(&mut state, response(AFTER, "C", "child")).is_empty());
+        assert!(state.session.is_empty());
         assert!(state.partial);
     }
 }

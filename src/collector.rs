@@ -106,6 +106,7 @@ struct Cursor {
     modified: u64,
     seal: u64,
     codex: CodexState,
+    legacy_rewrite_blocked: bool,
     observed: bool,
     partial: bool,
 }
@@ -416,11 +417,45 @@ impl Collector {
         }
         let mut file = File::open(&input.path)?;
         let size = file.metadata()?.len();
+        // An old Codex cursor may have indexed events under a different owner.
+        // Replaying a rewritten prefix could insert the same events under new
+        // keys. There is no per-file provenance in the events table to undo
+        // that safely. Keep the old events and require a separate fresh index.
+        let prefix_changed = cursor.offset > size
+            || (cursor.offset > 0 && cursor.seal != seal(&mut file, cursor.offset)?);
+        if source == Source::Codex && (cursor.legacy_rewrite_blocked || (legacy && prefix_changed))
+        {
+            cursor.legacy_rewrite_blocked = true;
+            cursor.partial = true;
+            cursor.codex.partial = true;
+            cursor.size = size;
+            cursor.modified = modified;
+            let tx = self.db.transaction()?;
+            save(&tx, &input.key, &cursor)?;
+            tx.commit()?;
+            return Ok(Some(file_health(&cursor, source)));
+        }
+        if source == Source::Codex
+            && legacy
+            && cursor.offset > 0
+            && cursor.offset == size
+            && cursor.size == size
+            && cursor.modified != modified
+        {
+            // A touch with an intact seal is not a reason to replay old keys.
+            // Coverage remains partial; the seal is not a full-prefix proof.
+            cursor.partial = true;
+            cursor.size = size;
+            cursor.modified = modified;
+            let tx = self.db.transaction()?;
+            save(&tx, &input.key, &cursor)?;
+            tx.commit()?;
+            return Ok(Some(file_health(&cursor, source)));
+        }
         // Retain stats across archival moves or rewrites. Verify the saved end
         // of the parsed prefix before resuming from it.
-        if cursor.offset > size
-            || (cursor.offset > 0 && cursor.size == size && cursor.modified != modified)
-            || (cursor.offset > 0 && cursor.seal != seal(&mut file, cursor.offset)?)
+        if prefix_changed
+            || (!legacy && cursor.offset > 0 && cursor.size == size && cursor.modified != modified)
         {
             cursor = Cursor::default();
             if source == Source::Codex {
@@ -445,6 +480,9 @@ impl Collector {
                         cursor.offset += bytes;
                         if oversized {
                             cursor.partial = true;
+                            if source == Source::Codex {
+                                cursor.codex.mark_uncertain_prefix();
+                            }
                         }
                     }
                     Line::End => break,
@@ -1391,6 +1429,235 @@ mod tests {
         let changed = core.refresh(|| true)?;
         assert_eq!(changed.antigravity.lifetime, Some(110));
         assert_eq!(changed.antigravity.events, 2);
+        Ok(())
+    }
+    #[test]
+    fn copied_metadata_cannot_rebind_a_resumed_rollout() -> Result<()> {
+        use serde_json::json;
+        let root = Sandbox::create();
+        let home = root.0.join("codex");
+        let sessions = home.join("sessions");
+        let data = root.0.join("data");
+        fs::create_dir_all(&sessions)?;
+        let file = sessions.join("rollout-synthetic-fork.jsonl");
+        let line = |value: serde_json::Value| value.to_string() + "\n";
+        let meta = |id: &str, stamp: &str, fork: bool| {
+            line(json!({
+                "type":"session_meta","timestamp":"2026-01-01T00:00:01Z",
+                "payload":{"id":id,"timestamp":stamp,"forked_from_id":if fork {Some("P")} else {None}}
+            }))
+        };
+        let response = |owner: &str, id: &str| {
+            line(json!({
+                "type":"token_usage_record","timestamp":"2026-01-01T00:00:02Z",
+                "payload":{"thread_id":owner,"response_id":id,"usage":{"total_tokens":9}}
+            }))
+        };
+        let sources = Sources {
+            codex: vec![home],
+            ..Sources::default()
+        };
+        append(&file, &meta("C", "2026-01-01T00:00:00Z", true));
+        {
+            let mut monitor = Collector::open(&data, sources.clone())?;
+            monitor.refresh(|| true)?;
+        }
+        append(&file, &meta("P", "2025-12-31T23:59:59Z", false));
+        append(&file, &response("P", "parent"));
+        append(&file, &response("C", "child"));
+        {
+            let mut monitor = Collector::open(&data, sources.clone())?;
+            let snapshot = monitor.refresh(|| true)?.codex;
+            assert_eq!(snapshot.lifetime, Some(9));
+            assert_eq!(snapshot.events, 1);
+        }
+        let mut monitor = Collector::open(&data, sources)?;
+        assert_eq!(monitor.refresh(|| true)?.codex.lifetime, Some(9));
+        Ok(())
+    }
+    #[test]
+    fn oversized_first_meta_cannot_bind_copied_parent() -> Result<()> {
+        use serde_json::json;
+        let root = Sandbox::create();
+        let home = root.0.join("codex");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions)?;
+        let file = sessions.join("rollout-synthetic-oversized.jsonl");
+        let oversized = format!(
+            r#"{{"type":"session_meta","timestamp":"2026-01-01T00:00:00Z","payload":{{"id":"C","forked_from_id":"P","padding":"{}"}}}}"#,
+            "x".repeat(LINE_LIMIT + 1)
+        );
+        append(&file, &(oversized + "\n"));
+        append(
+            &file,
+            &(json!({"type":"session_meta","timestamp":"2026-01-01T00:00:01Z",
+            "payload":{"id":"P"}})
+            .to_string()
+                + "\n"),
+        );
+        append(
+            &file,
+            &(json!({"type":"token_usage_record","timestamp":"2026-01-01T00:00:02Z",
+            "payload":{"thread_id":"P","response_id":"parent","usage":{"total_tokens":9}}})
+            .to_string()
+                + "\n"),
+        );
+        let mut monitor = Collector::open(
+            &root.0.join("data"),
+            Sources {
+                codex: vec![home],
+                ..Sources::default()
+            },
+        )?;
+        let snapshot = monitor.refresh(|| true)?.codex;
+        assert_eq!(snapshot.lifetime.unwrap_or(0), 0);
+        // With no attributable event, the existing UI reports unavailable.
+        assert_eq!(snapshot.coverage, Coverage::Unavailable);
+        assert!(
+            monitor
+                .cursor("C:rollout-synthetic-oversized.jsonl")?
+                .codex
+                .partial
+        );
+        Ok(())
+    }
+    #[test]
+    fn legacy_rewrite_does_not_replay_under_a_new_owner() -> Result<()> {
+        use serde_json::json;
+        for rewrite in [false, true] {
+            let root = Sandbox::create();
+            let home = root.0.join("codex");
+            let sessions = home.join("sessions");
+            let data = root.0.join("data");
+            fs::create_dir_all(&sessions)?;
+            let name = "rollout-synthetic-rewrite.jsonl";
+            let file = sessions.join(name);
+            let meta = json!({"type":"session_meta","timestamp":"2026-01-01T00:00:00Z",
+                "payload":{"id":"C","forked_from_id":"P"}})
+            .to_string()
+                + "\n";
+            let initial = meta + &count("2026-01-01T00:00:02Z", 100, 100);
+            append(&file, &initial);
+            let sources = Sources {
+                codex: vec![home],
+                ..Sources::default()
+            };
+            {
+                let mut monitor = Collector::open(&data, sources.clone())?;
+                assert_eq!(monitor.refresh(|| true)?.codex.lifetime, Some(100));
+                let key = format!("C:{name}");
+                let mut cursor: serde_json::Value = serde_json::from_str(&monitor.db.query_row(
+                    "SELECT state FROM cursors WHERE key=?1",
+                    [&key],
+                    |r| r.get::<_, String>(0),
+                )?)?;
+                cursor["modified"] = json!(0);
+                cursor["codex"]["accounting_version"] = json!(1);
+                cursor["codex"]["session"] = json!("P");
+                cursor["codex"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("session_meta_seen");
+                monitor.db.execute(
+                    "UPDATE events SET id='P'||substr(id,2) WHERE source=0 AND id LIKE 'C:%'",
+                    [],
+                )?;
+                monitor.db.execute(
+                    "UPDATE cursors SET state=?1 WHERE key=?2",
+                    params![cursor.to_string(), key],
+                )?;
+            }
+            if rewrite {
+                fs::write(
+                    &file,
+                    initial.replace("\"type\":\"event_msg\"", "\"type\" : \"event_msg\""),
+                )?;
+            }
+            {
+                let mut monitor = Collector::open(&data, sources.clone())?;
+                let snapshot = monitor.refresh(|| true)?.codex;
+                assert_eq!(snapshot.lifetime, Some(100), "rewrite={rewrite}");
+                assert_eq!(snapshot.events, 1);
+                assert_eq!(snapshot.coverage, Coverage::Partial);
+                assert_eq!(
+                    monitor.cursor(&format!("C:{name}"))?.legacy_rewrite_blocked,
+                    rewrite
+                );
+            }
+            append(&file, &count("2026-01-01T00:00:03Z", 125, 25));
+            let mut monitor = Collector::open(&data, sources)?;
+            let snapshot = monitor.refresh(|| true)?.codex;
+            assert_eq!(snapshot.lifetime, Some(if rewrite { 100 } else { 125 }));
+            assert_eq!(snapshot.coverage, Coverage::Partial);
+            let other = sessions.join("rollout-synthetic-other.jsonl");
+            let other_meta = json!({"type":"session_meta","timestamp":"2026-01-02T00:00:00Z",
+                "payload":{"id":"D"}})
+            .to_string()
+                + "\n";
+            append(
+                &other,
+                &(other_meta + &count("2026-01-02T00:00:02Z", 200, 200)),
+            );
+            let snapshot = monitor.refresh(|| true)?.codex;
+            assert_eq!(snapshot.lifetime, Some(if rewrite { 300 } else { 325 }));
+            assert_eq!(snapshot.coverage, Coverage::Partial);
+        }
+        Ok(())
+    }
+    #[test]
+    fn legacy_touch_can_complete_an_unterminated_tail() -> Result<()> {
+        use serde_json::json;
+        let root = Sandbox::create();
+        let home = root.0.join("codex");
+        let sessions = home.join("sessions");
+        let data = root.0.join("data");
+        fs::create_dir_all(&sessions)?;
+        let name = "rollout-synthetic-tail.jsonl";
+        let file = sessions.join(name);
+        let meta = json!({"type":"session_meta","timestamp":"2026-01-01T00:00:00Z",
+            "payload":{"id":"C","forked_from_id":"P"}})
+        .to_string()
+            + "\n";
+        let tail = count("2026-01-01T00:00:03Z", 125, 25);
+        let initial = meta + &count("2026-01-01T00:00:02Z", 100, 100) + tail.trim_end() + " ";
+        fs::write(&file, &initial)?;
+        let sources = Sources {
+            codex: vec![home],
+            ..Sources::default()
+        };
+        {
+            let mut monitor = Collector::open(&data, sources.clone())?;
+            assert_eq!(monitor.refresh(|| true)?.codex.lifetime, Some(100));
+            let key = format!("C:{name}");
+            let mut cursor: serde_json::Value = serde_json::from_str(&monitor.db.query_row(
+                "SELECT state FROM cursors WHERE key=?1",
+                [&key],
+                |r| r.get::<_, String>(0),
+            )?)?;
+            cursor["modified"] = json!(0);
+            cursor["codex"]["accounting_version"] = json!(1);
+            cursor["codex"]["session"] = json!("P");
+            cursor["codex"]
+                .as_object_mut()
+                .unwrap()
+                .remove("session_meta_seen");
+            monitor.db.execute(
+                "UPDATE events SET id='P'||substr(id,2) WHERE source=0 AND id LIKE 'C:%'",
+                [],
+            )?;
+            monitor.db.execute(
+                "UPDATE cursors SET state=?1 WHERE key=?2",
+                params![cursor.to_string(), key],
+            )?;
+        }
+        let mut completed = initial;
+        completed.pop();
+        completed.push('\n');
+        fs::write(&file, completed)?;
+        let mut monitor = Collector::open(&data, sources)?;
+        let snapshot = monitor.refresh(|| true)?.codex;
+        assert_eq!(snapshot.lifetime, Some(125));
+        assert_eq!(snapshot.coverage, Coverage::Partial);
         Ok(())
     }
 }
