@@ -23,6 +23,8 @@ pub struct Sources {
     pub agy: Vec<PathBuf>,
     pub claude: Vec<PathBuf>,
     pub gemini: Vec<PathBuf>,
+    // Explicit, experimental v2 event database only. No automatic discovery.
+    pub opencode: Option<PathBuf>,
 }
 
 impl Sources {
@@ -57,6 +59,9 @@ impl Sources {
             agy,
             claude,
             gemini,
+            opencode: std::env::var_os("OPENCODE_DB")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute()),
         }
     }
 }
@@ -86,6 +91,10 @@ pub struct Snapshot {
     pub antigravity: Usage,
     pub claude: Usage,
     pub gemini: Usage,
+    pub opencode: Usage,
+    pub opencode_retained_total: Option<i64>,
+    pub opencode_models: BTreeMap<String, Usage>,
+    pub opencode_retained_by_model: BTreeMap<String, i64>,
     pub models: BTreeMap<String, [Usage; 4]>,
     pub interrupted: bool,
 }
@@ -96,6 +105,7 @@ enum Source {
     Antigravity = 1,
     Claude = 2,
     Gemini = 3,
+    OpenCode = 4,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -128,7 +138,8 @@ struct Health {
 pub struct Collector {
     db: Connection,
     sources: Sources,
-    health: [Health; 4],
+    health: [Health; 5],
+    opencode_fresh: bool,
 }
 
 impl Collector {
@@ -155,7 +166,11 @@ impl Collector {
              CREATE TABLE IF NOT EXISTS cursors (key TEXT PRIMARY KEY, state TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS health (
                 source INTEGER PRIMARY KEY, observed INTEGER NOT NULL, partial INTEGER NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS opencode_events(
+                id TEXT PRIMARY KEY, time INTEGER NOT NULL, tokens INTEGER NOT NULL, model TEXT NOT NULL
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS opencode_event_day ON opencode_events(time);",
         )?;
         let has_model: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='model')",
@@ -177,13 +192,15 @@ impl Collector {
         let mut result = Self {
             db,
             sources,
-            health: [Health::default(); 4],
+            health: [Health::default(); 5],
+            opencode_fresh: false,
         };
         for source in [
             Source::Codex,
             Source::Antigravity,
             Source::Claude,
             Source::Gemini,
+            Source::OpenCode,
         ] {
             result.health[source as usize] = result
                 .db
@@ -274,6 +291,8 @@ impl Collector {
             })
         };
         let mut models = BTreeMap::<String, [Usage; 4]>::new();
+        let mut opencode_models = BTreeMap::<String, Usage>::new();
+        let mut opencode_retained_by_model = BTreeMap::<String, i64>::new();
         let mut statement = self.db.prepare_cached(
             "SELECT source, model,
                 sum(CASE WHEN time >= ?1 AND time < ?2 THEN tokens ELSE 0 END),
@@ -286,7 +305,7 @@ impl Collector {
             let source: usize = row.get(0)?;
             let label: String = row.get(1)?;
             let health = self.health[source];
-            models.entry(label).or_default()[source] = Usage {
+            let model_usage = Usage {
                 today: Some(row.get(2)?),
                 month: Some(row.get(3)?),
                 previous_month: Some(row.get(4)?),
@@ -298,6 +317,66 @@ impl Collector {
                     Coverage::Available
                 },
             };
+            models.entry(label).or_default()[source] = model_usage;
+        }
+        // Keep the experimental snapshot separate from the existing events/totals
+        // tables: v1.3.0 readers index their four-source arrays without a guard.
+        let mut opencode = Usage::default();
+        let mut retained_total = None;
+        if self.sources.opencode.is_some() {
+            opencode.coverage = Coverage::Partial;
+            if self.opencode_fresh {
+                let mut query = self.db.prepare_cached(
+                    "SELECT model,
+                      sum(CASE WHEN time>=?1 AND time<?2 THEN tokens ELSE 0 END),
+                      sum(CASE WHEN time>=?3 AND time<?4 THEN tokens ELSE 0 END),
+                      sum(CASE WHEN time>=?5 AND time<?3 THEN tokens ELSE 0 END),
+                      sum(tokens),count(*) FROM opencode_events GROUP BY model",
+                )?;
+                let mut rows = query.query(params![start, end, month, next_month, prior_month])?;
+                while let Some(row) = rows.next()? {
+                    let label: String = row.get(0)?;
+                    let count = |i| -> Result<Option<i64>> {
+                        let n: i64 = row.get(i)?;
+                        Ok((n > 0).then_some(n))
+                    };
+                    let u = Usage {
+                        today: count(1)?,
+                        month: count(2)?,
+                        previous_month: count(3)?,
+                        events: row.get(5)?,
+                        coverage: Coverage::Partial,
+                        ..Default::default()
+                    };
+                    let total: i64 = row.get(4)?;
+                    retained_total = Some(
+                        retained_total
+                            .unwrap_or(0i64)
+                            .checked_add(total)
+                            .ok_or("OpenCode retained total overflow")?,
+                    );
+                    let sum = |a: Option<i64>, b: Option<i64>| -> Result<Option<i64>> {
+                        if a.is_none() && b.is_none() {
+                            Ok(None)
+                        } else {
+                            Ok(Some(
+                                a.unwrap_or(0)
+                                    .checked_add(b.unwrap_or(0))
+                                    .ok_or("OpenCode retained range overflow")?,
+                            ))
+                        }
+                    };
+                    opencode.today = sum(opencode.today, u.today)?;
+                    opencode.month = sum(opencode.month, u.month)?;
+                    opencode.previous_month = sum(opencode.previous_month, u.previous_month)?;
+                    opencode.events = opencode
+                        .events
+                        .checked_add(u.events)
+                        .ok_or("OpenCode retained count overflow")?;
+                    opencode_retained_by_model.insert(label.clone(), total);
+                    opencode_models.insert(label, u);
+                }
+            }
         }
         Ok(Snapshot {
             date: date.to_string(),
@@ -305,6 +384,10 @@ impl Collector {
             antigravity: usage(Source::Antigravity)?,
             claude: usage(Source::Claude)?,
             gemini: usage(Source::Gemini)?,
+            opencode,
+            opencode_retained_total: retained_total,
+            opencode_models,
+            opencode_retained_by_model,
             models,
             interrupted,
         })
@@ -314,7 +397,7 @@ impl Collector {
         if !keep_running() {
             return self.snapshot(true);
         }
-        let mut health = [Health::default(); 4];
+        let mut health = [Health::default(); 5];
         let codex = find_codex(&self.sources.codex, &mut health[0]);
         for input in &codex {
             if !keep_running() {
@@ -375,6 +458,20 @@ impl Collector {
                     Ok(Some(value)) => merge(status, value),
                     Ok(None) => return self.snapshot(true),
                     Err(_) => status.partial = true,
+                }
+            }
+        }
+        self.opencode_fresh = false;
+        if let Some(path) = self.sources.opencode.clone() {
+            match self.scan_opencode(&path, &keep_running) {
+                Ok(Some(status)) => {
+                    merge(&mut health[4], status);
+                    self.opencode_fresh = true;
+                }
+                Ok(None) => return self.snapshot(true),
+                Err(_) => {
+                    health[4].observed = true;
+                    health[4].partial = true;
                 }
             }
         }
@@ -540,6 +637,9 @@ impl Collector {
                                 Ok(None) => (),
                                 Err(()) => cursor.partial = true,
                             }
+                        }
+                        Source::OpenCode => {
+                            return Err("OpenCode does not use line scanning".into());
                         }
                         Source::Antigravity => match formats::transcript(&line) {
                             Ok(Some(step)) => {
@@ -735,6 +835,61 @@ impl Collector {
         save(&tx, &input.key, &cursor)?;
         tx.commit()?;
         Ok(Some(file_health(&cursor, Source::Gemini)))
+    }
+
+    fn scan_opencode(
+        &mut self,
+        path: &Path,
+        keep_running: &impl Fn() -> bool,
+    ) -> Result<Option<Health>> {
+        // Use SQLite's ordinary read-only snapshot protocol. Immutable mode
+        // would ignore committed WAL contents. No source writes are requested;
+        // SQLite may maintain read locks in existing WAL shared-memory sidecars.
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || link(&meta) {
+            return Err("Unsupported OpenCode database path".into());
+        }
+        let mut source = Connection::open_with_flags(
+            sqlite_uri(path, "mode=ro"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        source.busy_timeout(Duration::from_millis(75))?;
+        source.execute_batch(
+            "PRAGMA query_only=ON; PRAGMA cache_size=-384; PRAGMA temp_store=MEMORY;",
+        )?;
+        let read = source.transaction()?;
+        let tx = self.db.transaction()?;
+        // Retained projections can be updated downward, reverted, or deleted.
+        // Replace only the independent retained table in the same transaction.
+        tx.execute("DELETE FROM opencode_events", [])?;
+        let mut retained = 0i64;
+        let status = crate::opencode::scan(&read, keep_running, |event| {
+            retained = retained
+                .checked_add(event.tokens)
+                .ok_or("OpenCode retained total overflow")?;
+            tx.execute(
+                "INSERT INTO opencode_events(id,time,tokens,model) VALUES (?1,?2,?3,?4)",
+                params![
+                    event.key,
+                    event.time,
+                    event.tokens,
+                    event.model.unwrap_or_default()
+                ],
+            )?;
+            Ok(())
+        })?;
+        let Some(status) = status else {
+            return Ok(None);
+        };
+        if !keep_running() {
+            return Ok(None);
+        }
+        read.commit()?;
+        tx.commit()?;
+        Ok(Some(Health {
+            observed: status.observed,
+            partial: status.partial,
+        }))
     }
 
     fn scan_database(
@@ -1125,6 +1280,7 @@ fn read_line(
                     Source::Antigravity => &[b"\"PLANNER_RESPONSE\""],
                     Source::Claude => &[b"\"assistant\""],
                     Source::Gemini => &[b"\"gemini\""],
+                    Source::OpenCode => &[],
                 };
                 let found = pattern
                     .iter()
@@ -1567,6 +1723,563 @@ mod tests {
 
     const COMPRESSED_NAME: &str =
         "rollout-2026-10-01T00-00-00-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl";
+
+    const OC_TIME: i64 = 1_767_225_600_000; // 2026-01-01 UTC
+    fn opencode_db(path: &Path) -> Result<Connection> {
+        let db = Connection::open(path)?;
+        db.execute_batch(
+            "CREATE TABLE session_v2(id TEXT PRIMARY KEY, fork_session_id TEXT,fork_boundary TEXT,tokens_input INTEGER,tokens_output INTEGER,tokens_reasoning INTEGER,tokens_cache_read INTEGER,tokens_cache_write INTEGER,version TEXT NOT NULL DEFAULT '2.7.0');
+             CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);
+             CREATE UNIQUE INDEX session_message_session_seq_idx ON session_message(session_id,seq);")?;
+        Ok(db)
+    }
+    fn oc_session(
+        db: &Connection,
+        id: &str,
+        parent: Option<&str>,
+        boundary: Option<&str>,
+        tokens: i64,
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO session_v2(id,fork_session_id,fork_boundary,tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write) VALUES(?1,?2,?3,?4,0,0,0,0)",
+            params![id, parent, boundary, tokens],
+        )?;
+        Ok(())
+    }
+    fn oc_message(
+        db: &Connection,
+        key: &str,
+        session: &str,
+        kind: &str,
+        seq: i64,
+        tokens: serde_json::Value,
+        provider: Option<&str>,
+        settled: bool,
+    ) -> Result<()> {
+        let mut data = serde_json::json!({"tokens":{"input":tokens,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.1,"model":{"id":"fixture","providerID":provider}});
+        if kind == "assistant" {
+            if settled {
+                data["time"] = serde_json::json!({"created":OC_TIME,"completed":OC_TIME+1});
+            }
+        } else {
+            data["status"] = serde_json::json!(if settled { "completed" } else { "running" });
+        }
+        db.execute(
+            "INSERT INTO session_message VALUES(?1,?2,?3,?4,?5,?6)",
+            params![key, session, kind, seq, OC_TIME, data.to_string()],
+        )?;
+        Ok(())
+    }
+    #[test]
+    fn opencode_retained_snapshot_forks_compaction_and_no_event_table() -> Result<()> {
+        let root = Sandbox::create();
+        let path = root.0.join("opencode.db");
+        let db = opencode_db(&path)?;
+        oc_session(&db, "ses_parent", None, None, 195)?;
+        oc_message(
+            &db,
+            "msg_p1",
+            "ses_parent",
+            "assistant",
+            0,
+            100.into(),
+            Some("openai"),
+            true,
+        )?;
+        oc_message(
+            &db,
+            "msg_p2",
+            "ses_parent",
+            "assistant",
+            1,
+            70.into(),
+            Some("openai"),
+            true,
+        )?;
+        oc_message(
+            &db,
+            "msg_p3",
+            "ses_parent",
+            "compaction",
+            2,
+            25.into(),
+            Some("openai"),
+            true,
+        )?;
+        oc_session(
+            &db,
+            "ses_child",
+            Some("ses_parent"),
+            Some(r#"{"type":"through","messageID":"msg_p1"}"#),
+            14,
+        )?;
+        oc_message(
+            &db,
+            "msg_copy",
+            "ses_child",
+            "assistant",
+            0,
+            100.into(),
+            Some("openai"),
+            true,
+        )?;
+        // Same timestamp as copied parent: must use the sequence cut, not milliseconds.
+        oc_message(
+            &db,
+            "msg_c1",
+            "ses_child",
+            "assistant",
+            1,
+            14.into(),
+            Some("openai"),
+            true,
+        )?;
+        oc_session(
+            &db,
+            "ses_before",
+            Some("ses_parent"),
+            Some(r#"{"type":"before","messageID":"msg_p2"}"#),
+            11,
+        )?;
+        oc_message(
+            &db,
+            "msg_copy2",
+            "ses_before",
+            "assistant",
+            0,
+            100.into(),
+            Some("openai"),
+            true,
+        )?;
+        oc_message(
+            &db,
+            "msg_b1",
+            "ses_before",
+            "assistant",
+            1,
+            11.into(),
+            Some("openai"),
+            true,
+        )?;
+        oc_session(
+            &db,
+            "ses_unresolved",
+            Some("ses_missing"),
+            Some(r#"{"type":"through","messageID":"msg_unknown"}"#),
+            77,
+        )?;
+        oc_message(
+            &db,
+            "msg_uncertain",
+            "ses_unresolved",
+            "assistant",
+            5,
+            77.into(),
+            Some("openai"),
+            true,
+        )?;
+        oc_session(&db, "ses_bridge", None, None, 20)?;
+        oc_message(
+            &db,
+            "msg_bridge",
+            "ses_bridge",
+            "assistant",
+            0,
+            20.into(),
+            Some("claude-agent"),
+            true,
+        )?;
+        oc_session(&db, "ses_pending", None, None, 0)?;
+        oc_message(
+            &db,
+            "msg_pending",
+            "ses_pending",
+            "assistant",
+            0,
+            900.into(),
+            Some("openai"),
+            false,
+        )?;
+        oc_session(&db, "ses_bad", None, None, 20)?;
+        oc_message(
+            &db,
+            "msg_bad",
+            "ses_bad",
+            "assistant",
+            0,
+            serde_json::json!(true),
+            Some("openai"),
+            true,
+        )?;
+        oc_session(&db, "ses_over", None, None, 2)?;
+        oc_message(
+            &db,
+            "msg_over",
+            "ses_over",
+            "assistant",
+            0,
+            3.into(),
+            Some("openai"),
+            true,
+        )?;
+        oc_session(&db, "ses_unknown", None, None, 99)?;
+        oc_message(
+            &db,
+            "msg_unknown_provider",
+            "ses_unknown",
+            "assistant",
+            0,
+            99.into(),
+            None,
+            true,
+        )?;
+        drop(db);
+        let before = fs::read(&path)?;
+        let mut collector = Collector::open(
+            &root.0.join("index"),
+            Sources {
+                opencode: Some(path.clone()),
+                ..Default::default()
+            },
+        )?;
+        let initial = collector.refresh(|| true)?;
+        assert_eq!(initial.opencode_retained_total, Some(220));
+        assert_eq!(initial.opencode.lifetime, None);
+        assert_eq!(initial.opencode.events, 5);
+        assert_eq!(initial.opencode.coverage, Coverage::Partial);
+        assert_eq!(initial.opencode_retained_by_model["openai/fixture"], 220);
+        assert_eq!(initial.opencode_models["openai/fixture"].lifetime, None);
+        assert!(initial.models.is_empty());
+        assert_eq!(
+            collector
+                .db
+                .query_row("SELECT COUNT(*) FROM events WHERE source>=4", [], |r| r
+                    .get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(
+            collector
+                .db
+                .query_row("SELECT COUNT(*) FROM totals WHERE source>=4", [], |r| r
+                    .get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(collector.refresh(|| true)?, initial);
+        assert_eq!(fs::read(&path)?, before);
+        assert!(!sidecar(&path, "-wal").exists());
+        let dated = collector.snapshot_for(
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            &FixedOffset::east_opt(0).unwrap(),
+            false,
+        )?;
+        assert_eq!(dated.opencode.today, Some(220));
+        assert_eq!(dated.opencode.previous_month, None);
+        Ok(())
+    }
+    #[test]
+    fn opencode_retained_snapshot_replaces_downward_and_revert_atomically() -> Result<()> {
+        let root = Sandbox::create();
+        let path = root.0.join("opencode.db");
+        let db = opencode_db(&path)?;
+        oc_session(&db, "ses_parent", None, None, 200)?;
+        oc_message(
+            &db,
+            "msg_p1",
+            "ses_parent",
+            "assistant",
+            0,
+            100.into(),
+            Some("openai"),
+            true,
+        )?;
+        drop(db);
+        let mut collector = Collector::open(
+            &root.0.join("index"),
+            Sources {
+                opencode: Some(path.clone()),
+                ..Default::default()
+            },
+        )?;
+        let tx = collector.db.transaction()?;
+        insert(
+            &tx,
+            Source::Codex,
+            Event {
+                key: "fixture".into(),
+                time: None,
+                tokens: 17,
+                model: None,
+            },
+        )?;
+        tx.commit()?;
+        assert_eq!(
+            collector.refresh(|| true)?.opencode_retained_total,
+            Some(100)
+        );
+        let db = Connection::open(&path)?;
+        db.execute(
+            "UPDATE session_message SET data=json_set(data,'$.tokens.input',150)",
+            [],
+        )?;
+        drop(db);
+        assert_eq!(
+            collector.refresh(|| true)?.opencode_retained_total,
+            Some(150)
+        );
+        let db = Connection::open(&path)?;
+        db.execute(
+            "UPDATE session_message SET data=json_set(data,'$.tokens.input',90)",
+            [],
+        )?;
+        drop(db);
+        assert_eq!(
+            collector.refresh(|| true)?.opencode_retained_total,
+            Some(90)
+        );
+        let renamed = root.0.join("temporarily-unavailable.db");
+        fs::rename(&path, &renamed)?;
+        let stale = collector.refresh(|| true)?;
+        assert_eq!(stale.opencode_retained_total, None);
+        assert_eq!(stale.opencode.coverage, Coverage::Partial);
+        assert_eq!(
+            collector
+                .db
+                .query_row("SELECT sum(tokens) FROM opencode_events", [], |r| r
+                    .get::<_, i64>(0))?,
+            90
+        );
+        fs::rename(&renamed, &path)?;
+        let db = Connection::open(&path)?;
+        db.execute("DELETE FROM session_message", [])?;
+        drop(db);
+        let partial = collector.refresh(|| true)?;
+        assert_eq!(partial.opencode_retained_total, None);
+        assert_eq!(partial.opencode.today, None);
+        assert_eq!(partial.opencode.coverage, Coverage::Partial);
+        assert_eq!(partial.codex.lifetime, Some(17));
+        Ok(())
+    }
+    #[test]
+    fn opencode_readonly_snapshot_reads_committed_wal_not_uncommitted_updates() -> Result<()> {
+        let root = Sandbox::create();
+        let path = root.0.join("opencode.db");
+        let mut writer = opencode_db(&path)?;
+        writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?;
+        oc_session(&writer, "ses_parent", None, None, 500)?;
+        oc_message(
+            &writer,
+            "msg_p1",
+            "ses_parent",
+            "assistant",
+            0,
+            100.into(),
+            Some("openai"),
+            true,
+        )?;
+        assert!(fs::metadata(sidecar(&path, "-wal"))?.len() > 0);
+        let mut collector = Collector::open(
+            &root.0.join("index"),
+            Sources {
+                opencode: Some(path.clone()),
+                ..Default::default()
+            },
+        )?;
+        let before = fs::read(&path)?;
+        let wal = fs::read(sidecar(&path, "-wal"))?;
+        assert_eq!(
+            collector.refresh(|| true)?.opencode_retained_total,
+            Some(100)
+        );
+        assert_eq!(fs::read(&path)?, before);
+        assert_eq!(fs::read(sidecar(&path, "-wal"))?, wal);
+        let pending = writer.transaction()?;
+        pending.execute(
+            "UPDATE session_message SET data=json_set(data,'$.tokens.input',222)",
+            [],
+        )?;
+        assert_eq!(
+            collector.refresh(|| true)?.opencode_retained_total,
+            Some(100)
+        );
+        pending.commit()?;
+        assert_eq!(
+            collector.refresh(|| true)?.opencode_retained_total,
+            Some(222)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_metadata_controls_and_cancellation_preserve_previous_index() -> Result<()> {
+        let root = Sandbox::create();
+        let path = root.0.join("opencode.db");
+        let db = opencode_db(&path)?;
+        oc_session(&db, "ses_a", None, None, 100)?;
+        oc_message(
+            &db,
+            "msg_a",
+            "ses_a",
+            "assistant",
+            0,
+            100.into(),
+            Some("openai"),
+            true,
+        )?;
+        oc_session(&db, "ses_b", None, None, 50)?;
+        oc_message(
+            &db,
+            "msg_b",
+            "ses_b",
+            "assistant",
+            0,
+            50.into(),
+            Some("anthropic"),
+            true,
+        )?;
+        oc_session(&db, "ses_bad", None, None, 20)?;
+        db.execute(
+            "INSERT INTO session_message VALUES('msg_malformed','ses_bad','assistant',0,?1,'{')",
+            [OC_TIME],
+        )?;
+        oc_message(
+            &db,
+            "msg_float",
+            "ses_bad",
+            "assistant",
+            1,
+            serde_json::json!(1.5),
+            Some("openai"),
+            true,
+        )?;
+        oc_session(&db, "ses_wrong", None, None, 20)?;
+        // Same scalar sum as the projection, wrong per-component accounting.
+        oc_message(
+            &db,
+            "msg_wrong",
+            "ses_wrong",
+            "assistant",
+            0,
+            19.into(),
+            Some("openai"),
+            true,
+        )?;
+        db.execute("UPDATE session_message SET data=json_set(data,'$.tokens.output',1) WHERE id='msg_wrong'",[])?;
+        oc_session(&db, "ses_compaction", None, None, 25)?;
+        oc_message(
+            &db,
+            "msg_compaction",
+            "ses_compaction",
+            "compaction",
+            0,
+            25.into(),
+            Some("openai"),
+            true,
+        )?;
+        db.execute_batch("CREATE TABLE event (id TEXT PRIMARY KEY, aggregate_id TEXT, type TEXT, data TEXT); INSERT INTO event VALUES('evt_dup','ses_compaction','session.usage.recorded.1','{}');")?;
+        drop(db);
+        let mut collector = Collector::open(
+            &root.0.join("index"),
+            Sources {
+                opencode: Some(path.clone()),
+                ..Default::default()
+            },
+        )?;
+        let first = collector.refresh(|| true)?;
+        assert_eq!(first.opencode_retained_total, Some(175));
+        assert_eq!(first.opencode_retained_by_model["openai/fixture"], 125);
+        assert_eq!(first.opencode_retained_by_model["anthropic/fixture"], 50);
+        let db = Connection::open(&path)?;
+        db.execute(
+            "UPDATE session_message SET data=json_set(data,'$.tokens.input',90) WHERE id='msg_a'",
+            [],
+        )?;
+        drop(db);
+        let calls = std::cell::Cell::new(0usize);
+        let paused = collector.scan_opencode(&path, &|| {
+            let n = calls.get();
+            calls.set(n + 1);
+            n < 3
+        })?;
+        assert!(paused.is_none());
+        assert_eq!(
+            collector
+                .db
+                .query_row("SELECT sum(tokens) FROM opencode_events", [], |r| r
+                    .get::<_, i64>(0))?,
+            175
+        );
+        assert_eq!(
+            collector.refresh(|| true)?.opencode_retained_total,
+            Some(165)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_excludes_migrated_and_unknown_versions() -> Result<()> {
+        let root = Sandbox::create();
+        let path = root.0.join("opencode.db");
+        let db = opencode_db(&path)?;
+        for (session, message, version, tokens) in [
+            ("ses_current", "msg_current", "2.7.0", 100),
+            ("ses_migrated", "msg_migrated", "1.19.6", 900),
+            ("ses_unknown", "msg_unknown", "2.8.0", 800),
+        ] {
+            oc_session(&db, session, None, None, tokens)?;
+            db.execute(
+                "UPDATE session_v2 SET version=?1 WHERE id=?2",
+                params![version, session],
+            )?;
+            oc_message(
+                &db,
+                message,
+                session,
+                "assistant",
+                0,
+                tokens.into(),
+                Some("openai"),
+                true,
+            )?;
+        }
+        drop(db);
+        let mut collector = Collector::open(
+            &root.0.join("index"),
+            Sources {
+                opencode: Some(path),
+                ..Default::default()
+            },
+        )?;
+        let result = collector.refresh(|| true)?;
+        assert_eq!(result.opencode_retained_total, Some(100));
+        assert_eq!(result.opencode.coverage, Coverage::Partial);
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_unsupported_schema_absent_opt_in_and_malformed_are_unknown() -> Result<()> {
+        let root = Sandbox::create();
+        let path = root.0.join("opencode.db");
+        let db = Connection::open(&path)?;
+        db.execute_batch("CREATE TABLE session(id TEXT);")?;
+        drop(db);
+        let mut collector = Collector::open(
+            &root.0.join("index"),
+            Sources {
+                opencode: Some(path),
+                ..Default::default()
+            },
+        )?;
+        let result = collector.refresh(|| true)?;
+        assert_eq!(result.opencode_retained_total, None);
+        assert_eq!(result.opencode.coverage, Coverage::Partial);
+        let mut off = Collector::open(&root.0.join("index"), Sources::default())?;
+        assert_eq!(
+            off.refresh(|| true)?.opencode.coverage,
+            Coverage::Unavailable
+        );
+        Ok(())
+    }
+
     const PLAIN: &[u8] = include_bytes!("../tests/fixtures/codex_compressed/plain.jsonl");
     const PACKED: &[u8] = include_bytes!("../tests/fixtures/codex_compressed/plain.zst");
     const EXTENDED: &[u8] = include_bytes!("../tests/fixtures/codex_compressed/extended.jsonl");
