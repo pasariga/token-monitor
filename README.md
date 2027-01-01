@@ -14,7 +14,7 @@ Use the period tabs to switch between today, this month, last month and lifetime
 
 ## Experimental OpenCode v2 (retained data only)
 
-In builds with OpenCode support, fully exit Token Monitor, set `OPENCODE_DB`
+In builds with OpenCode support, fully exit Token Monitor, set `TOKEN_MONITOR_OPENCODE_DB`
 to the **absolute path of an OpenCode 2.7.0 SQLite database file**, then relaunch
 from that environment. In settings, enable **独立显示 OpenCode（仅保留数据）**.
 There is no automatic database discovery or support for older OpenCode

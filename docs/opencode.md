@@ -3,8 +3,8 @@
 This feature is opt-in in builds that include OpenCode support. It does not
 discover OpenCode databases or migrate older OpenCode storage formats.
 Supply the **absolute path to your OpenCode v2 SQLite database file** (not its
-directory) with the environment variable `OPENCODE_DB`. Only the explicitly
-specified regular file is supported. Relative paths and symbolic-link inputs
+directory) with the environment variable `TOKEN_MONITOR_OPENCODE_DB`. Only the explicitly
+specified regular file is supported. OpenCode's own `OPENCODE_DB` variable does not enable this feature. Relative paths and symbolic-link inputs
 are not supported. The expected schema includes `session_v2` and
 `session_message`. Only sessions with the exact recorded version `2.7.0`
 are considered; older, migrated, development and unverified versions are
@@ -17,7 +17,7 @@ look similar, because legacy migrations can lose fork lineage.
    for that process and launch Token Monitor:
 
    ```powershell
-   $env:OPENCODE_DB = 'C:\path\to\your\opencode.db'
+   $env:TOKEN_MONITOR_OPENCODE_DB = 'C:\path\to\your\opencode.db'
    Start-Process -FilePath '.\TokenMonitor.exe'
    ```
 
@@ -35,7 +35,7 @@ look similar, because legacy migrations can lose fork lineage.
 4. To disable collection, fully exit Token Monitor, remove the environment
    variable from the environment used to start it, and relaunch. For a
    PowerShell-session variable, use
-   `Remove-Item Env:OPENCODE_DB -ErrorAction SilentlyContinue`.
+   `Remove-Item Env:TOKEN_MONITOR_OPENCODE_DB -ErrorAction SilentlyContinue`.
 
 ### Meaning and limits
 
@@ -90,7 +90,7 @@ fully exit the widget and choose a fresh output filename and a separate index
 directory (not the OpenCode database):
 
 ```powershell
-$env:OPENCODE_DB = 'C:\path\to\your\opencode.db'
+$env:TOKEN_MONITOR_OPENCODE_DB = 'C:\path\to\your\opencode.db'
 Start-Process -FilePath '.\TokenMonitor.exe' -ArgumentList '--scan-once', 'usage.json', 'isolated-index' -Wait
 ```
 

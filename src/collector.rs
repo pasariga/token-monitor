@@ -27,6 +27,12 @@ pub struct Sources {
     pub opencode: Option<PathBuf>,
 }
 
+fn configured_opencode(get: impl FnOnce(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    get("TOKEN_MONITOR_OPENCODE_DB")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
 impl Sources {
     pub fn local() -> Self {
         let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
@@ -59,9 +65,7 @@ impl Sources {
             agy,
             claude,
             gemini,
-            opencode: std::env::var_os("OPENCODE_DB")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute()),
+            opencode: configured_opencode(|key| std::env::var_os(key)),
         }
     }
 }
@@ -1601,6 +1605,27 @@ mod tests {
     use super::*;
     use chrono::FixedOffset;
     use std::io::Write;
+
+    #[test]
+    fn opencode_requires_its_own_explicit_absolute_path() {
+        let path = std::env::temp_dir().join("fixture-opencode.db");
+        let lookup = |key: &str| match key {
+            "OPENCODE_DB" => Some(std::ffi::OsString::from("ignored")),
+            "TOKEN_MONITOR_OPENCODE_DB" => Some(path.clone().into_os_string()),
+            _ => None,
+        };
+        assert_eq!(configured_opencode(lookup), Some(path));
+        assert_eq!(
+            configured_opencode(
+                |key| (key == "OPENCODE_DB").then(|| std::ffi::OsString::from("legacy"))
+            ),
+            None
+        );
+        assert_eq!(
+            configured_opencode(|_| Some(std::ffi::OsString::from("relative.db"))),
+            None
+        );
+    }
 
     #[test]
     fn watcher_recognizes_compressed_codex_without_widening_other_filters() {

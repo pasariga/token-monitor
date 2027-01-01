@@ -453,7 +453,7 @@ fn number(value: Option<i64>, full: bool) -> String {
 
 fn opencode_status(snapshot: &Snapshot, configured: bool) -> &'static str {
     if !configured {
-        "未配置 OPENCODE_DB（绝对路径）"
+        "未配置 TOKEN_MONITOR_OPENCODE_DB（绝对路径）"
     } else if snapshot.opencode_retained_total.is_none() {
         "部分数据 · 当前无可用记录"
     } else {
@@ -801,7 +801,7 @@ mod opencode_scope_tests {
         let mut snapshot = Snapshot::default();
         assert_eq!(
             opencode_status(&snapshot, false),
-            "未配置 OPENCODE_DB（绝对路径）"
+            "未配置 TOKEN_MONITOR_OPENCODE_DB（绝对路径）"
         );
         assert_eq!(
             opencode_status(&snapshot, true),
