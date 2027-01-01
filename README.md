@@ -21,6 +21,19 @@ Use the period tabs to switch between today, this month, last month and lifetime
 | Claude Code | Assistant records in the local projects directory. Streaming repeats of the same message settle at the highest valid total. Normal input, cache reads, cache creation and output are counted once. |
 | Gemini CLI | Local session JSON and JSONL under `.gemini/tmp`. Uses the recorded per-message total, which already accounts for cached prompt tokens. |
 
+Codex legacy counters can explicitly reset to zero. New scans recognize a
+complete, later zero snapshot without contradictory last usage as a new
+counter epoch; a nonzero decrease alone is not treated as a reset. A stale
+zero with a rewritten later timestamp cannot be identified from counters
+alone. An index
+created before this fix may already contain incorrect historical totals:
+resuming an old cursor for an available file reports partial coverage and
+retains existing events. This does not classify all legacy indexed events,
+including files no longer available.
+Re-scanning the same index is not a historical correction. To independently
+recalculate available history, keep the old database and scan into a separate
+new index; logs no longer available cannot be recovered.
+
 Model filtering uses message or step metadata and Codex turn context for per-response records. Existing historical rows, ambiguous cumulative amounts, and the Antigravity database fallback can remain under **Unknown model**. Model labels are client log metadata. Dated periods use Windows local dates. Missing or unparseable data does not prevent other clients from updating.
 
 Token Monitor reads files locally and stores usage counts, timestamps, model labels, deduplication identifiers and scan cursors. It does not send prompts, sessions, credentials or usage to a server. File notifications avoid repeated imports. The default low-memory mode pauses collection below 2 GiB available RAM.
