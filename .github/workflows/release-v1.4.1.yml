@@ -67,6 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = push
+          test "$BEFORE" = 41b03b2dc39cae0b698dc5699ae9161feac3b372
           test "$GITHUB_REF" = refs/heads/main
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$BEFORE" "$GITHUB_SHA"
