@@ -2309,6 +2309,95 @@ mod tests {
     const PACKED: &[u8] = include_bytes!("../tests/fixtures/codex_compressed/plain.zst");
     const EXTENDED: &[u8] = include_bytes!("../tests/fixtures/codex_compressed/extended.jsonl");
 
+    #[test]
+    #[ignore = "requires a generated >1 GiB synthetic Zstandard fixture"]
+    fn stress_large_frame_cancel() -> Result<()> {
+        let (root, sources, _, packed) = compressed_setup()?;
+        let fixture = PathBuf::from(
+            std::env::var_os("TOKEN_MONITOR_STRESS_FIXTURE").ok_or("fixture path required")?,
+        );
+        let size = fs::metadata(&fixture)?.len();
+        assert!(size > 3 && size < 16 * 1024 * 1024);
+        fs::copy(fixture, &packed)?;
+        let bytes = fs::read(&packed)?;
+        assert!(bytes.len() > 3 && bytes.len() < 16 * 1024 * 1024);
+        fs::write(&packed, &bytes[..bytes.len() - 3])?;
+        let mut truncated = Collector::open(&root.0.join("truncated"), sources.clone())?;
+        let bad = truncated.refresh(|| true)?;
+        assert!(!bad.interrupted);
+        assert_eq!(bad.codex.events, 0);
+        assert_ne!(bad.codex.coverage, Coverage::Available);
+        let bad_cursors: i64 = truncated
+            .db
+            .query_row("SELECT count(*) FROM cursors", [], |r| r.get(0))?;
+        assert_eq!(bad_cursors, 0);
+        fs::write(&packed, &bytes)?;
+        let repaired = truncated.refresh(|| true)?;
+        assert!(!repaired.interrupted);
+        assert_eq!(
+            (
+                repaired.codex.lifetime,
+                repaired.codex.events,
+                repaired.codex.coverage
+            ),
+            (Some(200), 2, Coverage::Available)
+        );
+        let calls = std::cell::Cell::new(0usize);
+        let mut full = Collector::open(&root.0.join("full"), sources.clone())?;
+        let snap = full.refresh(|| {
+            calls.set(calls.get() + 1);
+            true
+        })?;
+        assert!(!snap.interrupted);
+        assert_eq!(
+            (snap.codex.lifetime, snap.codex.events, snap.codex.coverage),
+            (Some(200), 2, Coverage::Available)
+        );
+        let cursor: String = full
+            .db
+            .query_row("SELECT state FROM cursors", [], |r| r.get(0))?;
+        let cursor: serde_json::Value = serde_json::from_str(&cursor)?;
+        assert_eq!(cursor["offset"].as_u64(), Some(1_074_856_160));
+        let total = calls.get();
+        assert!(total > 100);
+        let mut cancelled = Collector::open(&root.0.join("cancelled"), sources)?;
+        calls.set(0);
+        let started = std::time::Instant::now();
+        let partial = cancelled.refresh(|| {
+            calls.set(calls.get() + 1);
+            calls.get() < total / 2
+        })?;
+        let cancel_ms = started.elapsed().as_millis();
+        assert!(partial.interrupted);
+        let events: i64 =
+            cancelled
+                .db
+                .query_row("SELECT count(*) FROM events WHERE source=0", [], |r| {
+                    r.get(0)
+                })?;
+        let cursors: i64 = cancelled
+            .db
+            .query_row("SELECT count(*) FROM cursors", [], |r| r.get(0))?;
+        assert_eq!((events, cursors), (0, 0));
+        let recovery_started = std::time::Instant::now();
+        let recovered = cancelled.refresh(|| true)?;
+        assert!(!recovered.interrupted);
+        assert_eq!(
+            (
+                recovered.codex.lifetime,
+                recovered.codex.events,
+                recovered.codex.coverage
+            ),
+            (Some(200), 2, Coverage::Available)
+        );
+        println!(
+            "STRESS_CANCEL full_callbacks={total} cancelled_at={} cancel_ms={cancel_ms} recovery_ms={} events={events} cursors={cursors} recovered=200",
+            calls.get(),
+            recovery_started.elapsed().as_millis()
+        );
+        Ok(())
+    }
+
     fn compressed_setup() -> Result<(Sandbox, Sources, PathBuf, PathBuf)> {
         let root = Sandbox::create();
         let home = root.0.join("codex");
