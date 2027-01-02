@@ -67,13 +67,19 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = push
+          test "$BEFORE" = 41b03b2dc39cae0b698dc5699ae9161feac3b372
           test "$GITHUB_REF" = refs/heads/main
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$BEFORE" "$GITHUB_SHA"
           python - <<'PY'
           import os, pathlib, subprocess, tomllib
-          before = subprocess.check_output(["git", "show", os.environ["BEFORE"] + ":Cargo.toml"])
+          # The release version was introduced in the reviewed release PR.
+          release_commit = "41b03b2dc39cae0b698dc5699ae9161feac3b372"
+          subprocess.run(["git", "merge-base", "--is-ancestor", release_commit, os.environ["GITHUB_SHA"]], check=True)
+          before = subprocess.check_output(["git", "show", release_commit + "^1:Cargo.toml"])
+          introduced = subprocess.check_output(["git", "show", release_commit + ":Cargo.toml"])
           assert tomllib.loads(before.decode())["package"]["version"] == "1.4.0"
+          assert tomllib.loads(introduced.decode())["package"]["version"] == "1.4.1"
           assert tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"] == "1.4.1"
           lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text())
           assert [p["version"] for p in lock["package"] if p["name"] == "token-monitor"] == ["1.4.1"]
@@ -81,8 +87,8 @@ jobs:
           assert "AppVersion=1.4.1" in iss
           assert "OutputBaseFilename=TokenMonitor-1.4.1-win-x64-Setup" in iss
           PY
-          if git cat-file -e "$BEFORE:docs/releases/v1.4.1.md" 2>/dev/null; then
-            echo "Release notes already existed before this push; refusing to publish."
+          if git diff --quiet "$BEFORE" "$GITHUB_SHA" -- docs/releases/v1.4.1.md; then
+            echo "Release notes did not change in this push; refusing to publish."
             exit 1
           fi
           cd release-assets
