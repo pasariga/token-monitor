@@ -15,6 +15,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 const LINE_LIMIT: usize = 1024 * 1024;
+const GEMINI_JSONL_VERSION: u8 = 1;
 const PREFIX_BYTES: usize = 768;
 
 #[derive(Clone, Default)]
@@ -120,6 +121,7 @@ struct Cursor {
     modified: u64,
     seal: u64,
     compressed: bool,
+    gemini_jsonl_version: u8,
     codex: CodexState,
     legacy_rewrite_blocked: bool,
     observed: bool,
@@ -514,6 +516,13 @@ impl Collector {
             return self.scan_compressed_codex(input, keep_running);
         }
         let mut cursor = self.cursor(&input.key)?;
+        // Older versions skipped $set records while advancing the cursor.
+        // Replay existing Gemini JSONL once; stable message IDs make the
+        // event upsert idempotent. Do not delete historical events.
+        if source == Source::Gemini && cursor.gemini_jsonl_version != GEMINI_JSONL_VERSION {
+            cursor = Cursor::default();
+            cursor.gemini_jsonl_version = GEMINI_JSONL_VERSION;
+        }
         let legacy = source == Source::Codex && cursor.codex.prepare_cursor(cursor.offset > 0);
         let size = input.metadata.len();
         let modified = modified(&input.metadata);
@@ -579,6 +588,9 @@ impl Collector {
                 && cursor.modified != modified)
         {
             cursor = Cursor::default();
+            if source == Source::Gemini {
+                cursor.gemini_jsonl_version = GEMINI_JSONL_VERSION;
+            }
             if source == Source::Codex {
                 cursor.codex.prepare_cursor(false);
                 if legacy {
@@ -628,20 +640,28 @@ impl Collector {
                                 insert(&tx, source, event)?;
                             }
                         }
-                        Source::Claude | Source::Gemini => {
-                            let parsed = match source {
-                                Source::Claude => clients::claude(&line),
-                                _ => clients::gemini_line(&line),
-                            };
-                            match parsed {
-                                Ok(Some(event)) => {
-                                    cursor.observed = true;
-                                    insert(&tx, source, event)?;
-                                }
-                                Ok(None) => (),
-                                Err(()) => cursor.partial = true,
+                        Source::Claude => match clients::claude(&line) {
+                            Ok(Some(event)) => {
+                                cursor.observed = true;
+                                insert(&tx, source, event)?;
                             }
-                        }
+                            Ok(None) => (),
+                            Err(()) => cursor.partial = true,
+                        },
+                        Source::Gemini => match clients::gemini_line(&line) {
+                            Ok(events) => {
+                                for event in events {
+                                    match event {
+                                        Ok(event) => {
+                                            cursor.observed = true;
+                                            insert(&tx, source, event)?;
+                                        }
+                                        Err(()) => cursor.partial = true,
+                                    }
+                                }
+                            }
+                            Err(()) => cursor.partial = true,
+                        },
                         Source::OpenCode => {
                             return Err("OpenCode does not use line scanning".into());
                         }
@@ -1283,7 +1303,7 @@ fn read_line(
                     ],
                     Source::Antigravity => &[b"\"PLANNER_RESPONSE\""],
                     Source::Claude => &[b"\"assistant\""],
-                    Source::Gemini => &[b"\"gemini\""],
+                    Source::Gemini => &[b"\"gemini\"", b"\"$set\"", b"\"messages\""],
                     Source::OpenCode => &[],
                 };
                 let found = pattern
@@ -1700,6 +1720,124 @@ mod tests {
         assert_eq!(repeat.models[""][3].lifetime, Some(15));
         drop(collector);
         fs::remove_dir_all(temp)?;
+        Ok(())
+    }
+
+    fn gemini_message(id: &str, total: i64) -> serde_json::Value {
+        serde_json::json!({"id":id,"type":"gemini","timestamp":"2026-12-01T00:00:00Z",
+            "model":"gemini-fixture","tokens":{"total":total}})
+    }
+
+    #[test]
+    fn gemini_jsonl_replays_legacy_cursor_and_deduplicates_checkpoints() -> Result<()> {
+        let temp = Sandbox::create();
+        let root = temp.0.join("gemini");
+        fs::create_dir_all(root.join("project/chats"))?;
+        let path = root.join("project/chats/session-fixture.jsonl");
+        let a = gemini_message("a", 100);
+        let b = gemini_message("b", 150);
+        fs::write(&path, format!("{a}\n"))?;
+        let sources = Sources {
+            gemini: vec![root],
+            ..Sources::default()
+        };
+        let mut collector = Collector::open(&temp.0.join("index"), sources)?;
+        assert_eq!(collector.refresh(|| true)?.gemini.lifetime, Some(100));
+        append(
+            &path,
+            &format!("{}\n", serde_json::json!({"$set":{"messages":[a,b]}})),
+        );
+        // Simulate an old index that consumed the checkpoint without parsing it.
+        let (key, state): (String, String) =
+            collector
+                .db
+                .query_row("SELECT key,state FROM cursors", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+        let mut state: serde_json::Value = serde_json::from_str(&state)?;
+        let meta = fs::metadata(&path)?;
+        state
+            .as_object_mut()
+            .unwrap()
+            .remove("gemini_jsonl_version");
+        state["offset"] = meta.len().into();
+        state["size"] = meta.len().into();
+        state["modified"] = modified(&meta).into();
+        collector.db.execute(
+            "UPDATE cursors SET state=?1 WHERE key=?2",
+            params![state.to_string(), key],
+        )?;
+        let upgraded = collector.refresh(|| true)?;
+        assert_eq!(upgraded.gemini.lifetime, Some(250));
+        assert_eq!(upgraded.gemini.events, 2);
+        assert_eq!(collector.refresh(|| true)?.gemini, upgraded.gemini);
+        // Checkpoint repeats, rewinds and changes to an existing ID must not
+        // erase historical usage or count it a second time.
+        append(
+            &path,
+            &format!(
+                "{}\n",
+                serde_json::json!({"$set":{"messages":[gemini_message("b",180)]}})
+            ),
+        );
+        append(
+            &path,
+            &format!("{}\n", serde_json::json!({"$set":{"messages":[]}})),
+        );
+        let updated = collector.refresh(|| true)?;
+        assert_eq!(updated.gemini.lifetime, Some(280));
+        assert_eq!(updated.gemini.events, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_jsonl_header_and_oversized_checkpoint_are_accounted_for() -> Result<()> {
+        let temp = Sandbox::create();
+        let root = temp.0.join("gemini");
+        fs::create_dir_all(root.join("project/chats"))?;
+        let path = root.join("project/chats/session-fixture.jsonl");
+        // First gemini marker occurs past the prefix window.
+        let header = serde_json::json!({"padding":"x".repeat(PREFIX_BYTES + 20),
+            "messages":[gemini_message("header", 42)]});
+        let checkpoint = serde_json::json!({"$set":{"messages":[gemini_message("other", 58)]},
+            "padding":"x".repeat(LINE_LIMIT + 1)});
+        fs::write(&path, format!("{header}\n{checkpoint}\n"))?;
+        let mut collector = Collector::open(
+            &temp.0.join("index"),
+            Sources {
+                gemini: vec![root],
+                ..Sources::default()
+            },
+        )?;
+        let snapshot = collector.refresh(|| true)?;
+        assert_eq!(snapshot.gemini.lifetime, Some(42));
+        assert_eq!(snapshot.gemini.coverage, Coverage::Partial);
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_jsonl_incomplete_tail_is_retried_after_append() -> Result<()> {
+        let temp = Sandbox::create();
+        let root = temp.0.join("gemini");
+        fs::create_dir_all(root.join("project/chats"))?;
+        let path = root.join("project/chats/session-fixture.jsonl");
+        let checkpoint =
+            serde_json::json!({"$set":{"messages":[gemini_message("a",75)]}}).to_string();
+        let split = checkpoint.len() / 2;
+        fs::write(&path, &checkpoint[..split])?;
+        let mut collector = Collector::open(
+            &temp.0.join("index"),
+            Sources {
+                gemini: vec![root],
+                ..Sources::default()
+            },
+        )?;
+        assert_eq!(collector.refresh(|| true)?.gemini.events, 0);
+        append(&path, &format!("{}\n", &checkpoint[split..]));
+        let complete = collector.refresh(|| true)?;
+        assert_eq!(complete.gemini.lifetime, Some(75));
+        assert_eq!(complete.gemini.events, 1);
+        assert_eq!(collector.refresh(|| true)?.gemini, complete.gemini);
         Ok(())
     }
 
