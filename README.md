@@ -37,7 +37,7 @@ for the PowerShell example, exact limitations, and disabling the feature.
 | --- | --- |
 | Codex | Active and archived rollout JSONL and Zstandard-compressed `rollout-*.jsonl.zst`. Response IDs deduplicate usage. Legacy cumulative records fill missing totals. Cache is included in input and reasoning is included in output. |
 | Antigravity | Local planner transcripts with conversation, step and time deduplication. A read-only fallback handles closed conversation databases. Cache reads and separate writes are added once. |
-| Claude Code | Assistant records in the local projects directory. Streaming repeats of the same message settle at the highest valid total. Normal input, cache reads, cache creation and output are counted once. |
+| Claude Code | Assistant records in the local projects directory. Streaming repeats of the same message settle at the highest valid total. Top-level input, cache reads, cache creation and output are counted once. Separate advisor and compaction iterations are not added, so this can understate usage. These are recorded tokens, not a billing total. |
 | Gemini CLI | Local session JSON and JSONL under `.gemini/tmp`. Uses the recorded per-message total, which already accounts for cached prompt tokens. |
 
 Codex legacy counters can explicitly reset to zero. New scans recognize a
