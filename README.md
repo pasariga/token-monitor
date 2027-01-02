@@ -40,6 +40,14 @@ for the PowerShell example, exact limitations, and disabling the feature.
 | Claude Code | Assistant records in the local projects directory. Streaming repeats of the same message settle at the highest valid total. Top-level input, cache reads, cache creation and output are counted once. Separate advisor and compaction iterations are not added, so this can understate usage. These are recorded tokens, not a billing total. |
 | Gemini CLI | Local session JSON and JSONL under `.gemini/tmp`. Uses the recorded per-message total, which already accounts for cached prompt tokens. |
 
+Gemini JSONL scans also recover per-message usage from legacy `$set.messages`
+checkpoints and session headers. Repeated message IDs are deduplicated using
+the highest recorded total; a rewind does not undo already consumed tokens.
+On upgrade, existing Gemini JSONL cursors are replayed once from files still
+present, without deleting previously indexed events. Deleted files cannot be
+recovered. Lines over the 1 MiB limit are skipped and marked partial; this is
+not a guarantee of complete historical usage.
+
 Codex legacy counters can explicitly reset to zero. New scans recognize a
 complete, later zero snapshot without contradictory last usage as a new
 counter epoch; a nonzero decrease alone is not treated as a reset. A stale

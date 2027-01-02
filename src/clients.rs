@@ -110,8 +110,42 @@ fn gemini(row: GeminiMessage) -> Result<Option<Event>, ()> {
     }))
 }
 
-pub fn gemini_line(line: &[u8]) -> Result<Option<Event>, ()> {
-    gemini(serde_json::from_slice(line).map_err(|_| ())?)
+// Gemini CLI JSONL may contain a full message, a header with messages, or a
+// legacy $set checkpoint. Checkpoints are observations of already consumed
+// usage, not new requests. The collector deduplicates by stable message ID.
+#[derive(Deserialize)]
+struct GeminiLog {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<String>,
+    model: Option<String>,
+    timestamp: Option<String>,
+    tokens: Option<GeminiTokens>,
+    messages: Option<Vec<GeminiMessage>>,
+    #[serde(rename = "$set")]
+    set: Option<GeminiSet>,
+}
+#[derive(Deserialize)]
+struct GeminiSet {
+    messages: Option<Vec<GeminiMessage>>,
+}
+
+pub fn gemini_line(line: &[u8]) -> Result<Vec<Result<Event, ()>>, ()> {
+    let log: GeminiLog = serde_json::from_slice(line).map_err(|_| ())?;
+    if let Some(rows) = log.set.and_then(|set| set.messages).or(log.messages) {
+        return Ok(rows
+            .into_iter()
+            .filter_map(|row| gemini(row).transpose())
+            .collect());
+    }
+    let row = GeminiMessage {
+        kind: log.kind,
+        id: log.id,
+        model: log.model,
+        timestamp: log.timestamp,
+        tokens: log.tokens,
+    };
+    Ok(gemini(row).transpose().into_iter().collect())
 }
 
 pub fn gemini_session(reader: impl std::io::Read) -> Result<Vec<Result<Event, ()>>, ()> {
